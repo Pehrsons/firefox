@@ -5,6 +5,7 @@
 #ifndef DOM_MEDIA_SYNCTRACKSOURCEPROXY_H_
 #define DOM_MEDIA_SYNCTRACKSOURCEPROXY_H_
 
+#include "AsyncTrackSourceProxy.h"
 #include "GraphTrackHolder.h"
 #include "MediaStreamTrack.h"
 
@@ -17,12 +18,12 @@ namespace mozilla::dom {
  *
  * Only a live track is connected to its source. When it connects, the proxy
  * registers with the real source as the keep-alive sink of the track, and
- * creates a GraphTrackHolder, unless Clone() already did for a clone. The
- * holder owns the graph track that the track borrows and that forwards the
- * input track of the real source. It owns the holder until the track
- * disconnects. While connected, it forwards what the
- * real source tells its sinks to the track, and what the track asks of its
- * source to the real source. The holder does not reference the real source,
+ * creates a GraphTrackHolder, which owns the graph track that the track
+ * borrows and that forwards the input track of the real source, unless it took
+ * over the holder of a transferred track or Clone() gave it one for a clone. It
+ * owns the holder until the track disconnects. While connected, it forwards
+ * what the real source tells its sinks to the track, and what the track asks of
+ * its source to the real source. The holder does not reference the real source,
  * which we hold strongly and traverse in the cycle collector.
  */
 class SyncTrackSourceProxy final : public MediaStreamTrack::SourceProxy,
@@ -37,8 +38,17 @@ class SyncTrackSourceProxy final : public MediaStreamTrack::SourceProxy,
   static already_AddRefed<SyncTrackSourceProxy> Create(
       MediaStreamTrackSource* aSource);
 
+  /**
+   * Creates the proxy of a track for aSource, with the holder of its graph
+   * track, which is null if the track is ended.
+   */
+  static already_AddRefed<SyncTrackSourceProxy> Create(
+      MediaStreamTrackSource* aSource,
+      already_AddRefed<GraphTrackHolder> aHolder);
+
   // MediaStreamTrack::SourceProxy
   MediaStreamTrackSource* GetRealSource() const override { return mSource; }
+  TransferredSource TransferSource(bool aMuted) override;
   nsIPrincipal* GetPrincipal() const override;
   const nsString& Label() const override;
   const TrackingId& GetTrackingId() const override;
@@ -68,7 +78,8 @@ class SyncTrackSourceProxy final : public MediaStreamTrack::SourceProxy,
   void OverrideEnded() override;
 
  private:
-  explicit SyncTrackSourceProxy(MediaStreamTrackSource* aSource);
+  SyncTrackSourceProxy(MediaStreamTrackSource* aSource,
+                       already_AddRefed<GraphTrackHolder> aHolder);
   ~SyncTrackSourceProxy();
 
   // Shuts the holder down. The track borrowing its graph track must have
@@ -85,6 +96,8 @@ class SyncTrackSourceProxy final : public MediaStreamTrack::SourceProxy,
   // Owns the graph track that our track borrows. Null before ConnectSource()
   // for a new track, whose holder it creates, and if our track was ended from
   // the start. Set by Clone() for a clone. Null after DisconnectSource().
+  // A holder that we have always has a graph track, because it is shut down
+  // only by us, which then drops it.
   RefPtr<GraphTrackHolder> mHolder;
   // Whether we are registered with the real source as the sink of our track.
   bool mConnected = false;

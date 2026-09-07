@@ -6,7 +6,6 @@
 #define DOM_MEDIA_GRAPHTRACKHOLDER_H_
 
 #include "mozilla/RefPtr.h"
-#include "nsISupportsImpl.h"
 #include "nsThreadUtils.h"
 
 namespace mozilla {
@@ -19,19 +18,28 @@ class ProcessedMediaTrack;
 namespace dom {
 
 /**
- * Owns the MediaTrackGraph track of a MediaStreamTrack, which borrows it. The
- * SyncTrackSourceProxy of the MediaStreamTrack owns it.
+ * Owns the MediaTrackGraph track of a MediaStreamTrack, which borrows it. Only
+ * the main thread creates and destroys graph objects, so this lets tracks on
+ * other threads, i.e., in dedicated workers, have a graph track too.
  *
- * The graph track is destroyed in Shutdown() and nowhere else, so the
- * MediaStreamTrack borrowing it can rely on it until the holder's owner shuts
- * the holder down. The owner must Shutdown() the holder before dropping its
- * reference.
+ * There is one holder, and one graph track, per MediaStreamTrack, which moves
+ * with the track when it is transferred. The holder is owned by the source
+ * proxy of the track, on the track's thread: a SyncTrackSourceProxy or an
+ * AsyncTrackSourceProxy. The proxy shuts it down when the track no longer
+ * borrows the graph track.
  *
- * Main thread only.
+ * The holder is refcounted thread-safely, may be AddRefed and Released on any
+ * thread and is destroyed on the main thread when the last reference is
+ * released. Everything else is main thread only.
+ *
+ * The graph track is destroyed in Shutdown() and the destructor, so the
+ * MediaStreamTrack borrowing it can rely on it until its owner shuts the holder
+ * down.
  */
 class GraphTrackHolder final {
  public:
-  NS_INLINE_DECL_REFCOUNTING(GraphTrackHolder)
+  NS_INLINE_DECL_THREADSAFE_REFCOUNTING_WITH_DELETE_ON_MAIN_THREAD(
+      GraphTrackHolder)
 
   /**
    * Creates a holder for aInputTrack, the MediaTrack that a MediaStreamTrack's
@@ -43,14 +51,18 @@ class GraphTrackHolder final {
       mozilla::MediaTrack* aInputTrack, MediaTrackGraph* aGraph);
 
   /**
-   * Destroys the graph track.
+   * Destroys the graph track. Idempotent. The owner keeps its reference.
    */
   void Shutdown();
 
   /**
-   * The graph track, borrowed by the MediaStreamTrack. Null after Shutdown().
+   * The graph track, borrowed by the MediaStreamTrack. Non-null from creation
+   * until Shutdown(), and null after.
    */
-  ProcessedMediaTrack* GraphTrack() const { return mTrack; }
+  ProcessedMediaTrack* GraphTrack() const {
+    MOZ_ASSERT(NS_IsMainThread());
+    return mTrack;
+  }
 
  private:
   GraphTrackHolder(already_AddRefed<ProcessedMediaTrack> aTrack,

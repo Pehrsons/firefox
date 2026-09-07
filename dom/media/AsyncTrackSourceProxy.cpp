@@ -1,0 +1,343 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
+ * You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+#include "AsyncTrackSourceProxy.h"
+
+#include "MediaStreamError.h"
+#include "MediaTrackGraph.h"
+#include "mozilla/AbstractThread.h"
+#include "mozilla/AppShutdown.h"
+#include "mozilla/Logging.h"
+#include "mozilla/dom/WorkerCommon.h"
+#include "mozilla/dom/WorkerPrivate.h"
+#include "mozilla/dom/WorkerRef.h"
+#include "nsThreadUtils.h"
+
+extern mozilla::LazyLogModule gMediaStreamTrackLog;
+#undef LOG
+#define LOG(type, ...) \
+  MOZ_LOG_FMT(gMediaStreamTrackLog, type, MOZ_LOG_EXPAND_ARGS __VA_ARGS__)
+
+namespace mozilla::dom {
+
+NS_IMPL_ISUPPORTS0(AsyncTrackSourceProxy)
+
+/* static */
+already_AddRefed<AsyncTrackSourceSink> AsyncTrackSourceSink::Create(
+    MediaStreamTrackSource* aSource, GraphTrackHolder* aHolder, bool aEnabled,
+    bool aMuted) {
+  MOZ_ASSERT(NS_IsMainThread());
+  MOZ_ASSERT(aSource);
+  RefPtr<AsyncTrackSourceSink> sink = new AsyncTrackSourceSink(
+      aSource, aEnabled, aMuted, /* aEnded = */ !aHolder);
+  if (aHolder) {
+    sink->Connect(*aHolder);
+  }
+  return sink.forget();
+}
+
+AsyncTrackSourceSink::AsyncTrackSourceSink(MediaStreamTrackSource* aSource,
+                                           bool aEnabled, bool aMuted,
+                                           bool aEnded)
+    : mSource(aSource),
+      mWatchManager(this, AbstractThread::MainThread()),
+      mTrackEnded(AbstractThread::MainThread(), false,
+                  "AsyncTrackSourceSink::mTrackEnded"),
+      mMuted(AbstractThread::MainThread(), aMuted,
+             "AsyncTrackSourceSink::mMuted"),
+      mEnded(AbstractThread::MainThread(), aEnded,
+             "AsyncTrackSourceSink::mEnded"),
+      mSourceCanonicals(AbstractThread::MainThread(), SourceCanonicals(),
+                        "AsyncTrackSourceSink::mSourceCanonicals"),
+      mEnabled(aEnabled) {
+  LOG(LogLevel::Info,
+      ("AsyncTrackSourceSink {} created for source {}{}", fmt::ptr(this),
+       fmt::ptr(aSource), aEnded ? ", ended" : ""));
+}
+
+void AsyncTrackSourceSink::Connect(const GraphTrackHolder& aHolder) {
+  MOZ_ASSERT(NS_IsMainThread());
+  MOZ_ASSERT(mSource);
+  ProcessedMediaTrack* graphTrack = aHolder.GraphTrack();
+  MOZ_ASSERT(graphTrack);
+  mTrackEnded.Connect(&graphTrack->CanonicalEnded());
+  mWatchManager.Watch(mTrackEnded, &AsyncTrackSourceSink::OnTrackEnded);
+  mSource->RegisterSink(this);
+  mSourceCanonicals =
+      SourceCanonicals{.mSettings = &mSource->CanonicalSettings(),
+                       .mCapabilities = &mSource->CanonicalCapabilities()};
+  mSource->SinkEnabledStateChanged();
+}
+
+AsyncTrackSourceSink::~AsyncTrackSourceSink() {
+  MOZ_ASSERT(NS_IsMainThread());
+  LOG(LogLevel::Debug, ("AsyncTrackSourceSink {} destroyed", fmt::ptr(this)));
+  End();
+}
+
+void AsyncTrackSourceSink::SetEnabled(bool aEnabled) {
+  MOZ_ASSERT(NS_IsMainThread());
+  if (mEnabled == aEnabled) {
+    return;
+  }
+  mEnabled = aEnabled;
+  if (mEnded.Ref() || !mSource) {
+    return;
+  }
+  mSource->SinkEnabledStateChanged();
+}
+
+void AsyncTrackSourceSink::MutedChanged(bool aNewState) {
+  MOZ_ASSERT(NS_IsMainThread());
+  mMuted = aNewState;
+}
+
+void AsyncTrackSourceSink::OverrideEnded() {
+  MOZ_ASSERT(NS_IsMainThread());
+  End();
+}
+
+void AsyncTrackSourceSink::OnTrackEnded() {
+  MOZ_ASSERT(NS_IsMainThread());
+  if (!mTrackEnded) {
+    // The mirror was seeded with the track's initial state.
+    return;
+  }
+  End();
+}
+
+void AsyncTrackSourceSink::End() {
+  MOZ_ASSERT(NS_IsMainThread());
+  if (mEnded.Ref()) {
+    return;
+  }
+  LOG(LogLevel::Info, ("AsyncTrackSourceSink {} ended", fmt::ptr(this)));
+  // The final shutdown cycle collection runs after
+  // AbstractThread::ShutdownMainThread(), and nothing mirrors the sink's
+  // Canonicals by then.
+  MOZ_ASSERT(AbstractThread::GetCurrent() ||
+             AppShutdown::IsInOrBeyond(ShutdownPhase::XPCOMShutdownFinal));
+  if (AbstractThread::GetCurrent()) {
+    mEnded = true;
+  }
+  if (mSource) {
+    mSource->UnregisterSink(this);
+  }
+  mWatchManager.Shutdown();
+  mTrackEnded.DisconnectIfConnected();
+}
+
+/* static */
+already_AddRefed<AsyncTrackSourceProxy> AsyncTrackSourceProxy::Create(
+    MediaStreamTrack::TransferredData* aData) {
+  RefPtr<AsyncTrackSourceProxy> source = new AsyncTrackSourceProxy(
+      aData->mSource.forget(), aData->mHolder.forget(), aData->mLabel,
+      aData->mMediaSource, aData->mHasAlpha, aData->mMuted, aData->mSettings,
+      aData->mCapabilities, aData->mDeviceId, aData->mGroupId);
+
+  if (aData->mReadyState == MediaStreamTrackState::Ended) {
+    // An ended track never registers with the source, so there is nothing to
+    // keep alive or mirror. We only keep the async sink, to pass it on.
+    source->mDetached = true;
+    return source.forget();
+  }
+
+  if (!source->Init(aData->mEnabled)) {
+    return nullptr;
+  }
+  return source.forget();
+}
+
+// The current thread's AbstractThread must exist before we are created.
+AsyncTrackSourceProxy::AsyncTrackSourceProxy(
+    already_AddRefed<AsyncTrackSourceSink> aSink,
+    already_AddRefed<GraphTrackHolder> aHolder, const nsAString& aLabel,
+    MediaSourceEnum aMediaSource, bool aHasAlpha, bool aMuted,
+    const MediaStreamTrackSourceSettings& aSettings,
+    const MediaStreamTrackSourceCapabilities& aCapabilities,
+    const nsAString& aDeviceId, const nsAString& aGroupId)
+    : mHolder(aHolder),
+      mSink(aSink),
+      mOwningThread(AbstractThread::GetCurrent()),
+      mLabel(aLabel),
+      mDeviceId(aDeviceId),
+      mGroupId(aGroupId),
+      mMediaSource(aMediaSource),
+      mHasAlpha(aHasAlpha),
+      mWatchManager(this, mOwningThread),
+      mMuted(mOwningThread, aMuted, "AsyncTrackSourceProxy::mMuted"),
+      mEnded(mOwningThread, false, "AsyncTrackSourceProxy::mEnded"),
+      mSourceCanonicals(mOwningThread, SourceCanonicals(),
+                        "AsyncTrackSourceProxy::mSourceCanonicals"),
+      mSettings(mOwningThread, aSettings, "AsyncTrackSourceProxy::mSettings"),
+      mCapabilities(mOwningThread, aCapabilities,
+                    "AsyncTrackSourceProxy::mCapabilities") {
+  MOZ_ASSERT(mSink);
+  MOZ_ASSERT(IsCurrentThreadRunningWorker());
+  LOG(LogLevel::Info,
+      ("AsyncTrackSourceProxy {} created for sink {} and holder {}",
+       fmt::ptr(this), fmt::ptr(mSink.get()), fmt::ptr(mHolder.get())));
+}
+
+AsyncTrackSourceProxy::~AsyncTrackSourceProxy() { DisconnectSource(); }
+
+bool AsyncTrackSourceProxy::Init(bool aEnabled) {
+  NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
+  MOZ_ASSERT(!mDetached);
+
+  if (WorkerPrivate* workerPrivate = GetCurrentThreadWorkerPrivate()) {
+    RefPtr<StrongWorkerRef> workerRef = StrongWorkerRef::Create(
+        workerPrivate, "AsyncTrackSourceProxy", [self = RefPtr{this}] {
+          LOG(LogLevel::Info, ("AsyncTrackSourceProxy {} worker is going away",
+                               fmt::ptr(self.get())));
+          self->DisconnectSource();
+        });
+    if (NS_WARN_IF(!workerRef)) {
+      mDetached = true;
+      return false;
+    }
+    mWorkerRef = std::move(workerRef);
+  }
+
+  SetEnabled(aEnabled);
+  mMuted.Connect(mSink->CanonicalMuted());
+  mWatchManager.Watch(mMuted, &AsyncTrackSourceProxy::OnMutedChanged);
+  mEnded.Connect(mSink->CanonicalEnded());
+  mWatchManager.Watch(mEnded, &AsyncTrackSourceProxy::OnEnded);
+  mSourceCanonicals.Connect(mSink->CanonicalSourceCanonicals());
+  mWatchManager.Watch(mSourceCanonicals,
+                      &AsyncTrackSourceProxy::OnSourceCanonicalsChanged);
+  return true;
+}
+
+void AsyncTrackSourceProxy::SetEnabled(bool aEnabled) {
+  NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
+  // The dispatch fails only during shutdown, when the sources are shut down
+  // too and there is no enabled state left to follow.
+  (void)NS_DispatchToMainThread(NS_NewRunnableFunction(
+      "AsyncTrackSourceProxy::SetEnabled",
+      [sink = mSink, aEnabled] { sink->SetEnabled(aEnabled); }));
+}
+
+MediaStreamTrack::SourceProxy::TransferredSource
+AsyncTrackSourceProxy::TransferSource(bool aMuted) {
+  NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
+  // A track transferred again stays tied to the original source only. The
+  // async sink and the holder carry on with the new owner, and must not shut
+  // down when our track ends as part of the transfer. An ended track has no
+  // holder.
+  mSourceTransferred = true;
+  return {mSink, std::move(mHolder)};
+}
+
+// TODO(Bug 1991619): A track on a worker thread cannot borrow its holder's
+// graph track yet.
+ProcessedMediaTrack* AsyncTrackSourceProxy::ConnectSource(
+    MediaStreamTrack* aTrack) {
+  NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
+  MOZ_ASSERT(!mTrack);
+  MOZ_ASSERT(!mDetached);
+  mTrack = aTrack;
+  return nullptr;
+}
+
+void AsyncTrackSourceProxy::DisconnectSource() {
+  NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
+  if (mDetached) {
+    MOZ_ASSERT(!mTrack);
+    return;
+  }
+  mDetached = true;
+  mTrack = nullptr;
+  LOG(LogLevel::Info, ("AsyncTrackSourceProxy {} detaching", fmt::ptr(this)));
+  // mTrack no longer keeps the original source alive. Whether it stops is up
+  // to its remaining sinks, once the async sink has unregistered from it.
+  mWatchManager.Shutdown();
+  mMuted.DisconnectIfConnected();
+  mEnded.DisconnectIfConnected();
+  mSourceCanonicals.DisconnectIfConnected();
+  mSettings.DisconnectIfConnected();
+  mCapabilities.DisconnectIfConnected();
+  if (!mSourceTransferred) {
+    // The dispatch fails only during shutdown, when the async sink and the
+    // holder shut down with the graph anyway.
+    (void)NS_DispatchToMainThread(
+        NS_NewRunnableFunction("AsyncTrackSourceProxy::ShutdownSource",
+                               [sink = mSink, holder = std::move(mHolder)] {
+                                 sink->End();
+                                 if (holder) {
+                                   holder->Shutdown();
+                                 }
+                               }));
+  }
+  if (mWorkerRef) {
+    // Producers on other threads can dispatch updates to our mirrors until
+    // they have processed the disconnections above. Hold the worker until a
+    // round trip through each, queued behind those, is back on this thread.
+    InvokeAsync(AbstractThread::MainThread(), __func__,
+                [] { return GenericPromise::CreateAndResolve(true, __func__); })
+        ->Then(mOwningThread, __func__,
+               [workerRef = std::move(mWorkerRef)](
+                   const GenericPromise::ResolveOrRejectValue&) {});
+  }
+}
+
+void AsyncTrackSourceProxy::TrackEnabledChanged() {
+  NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
+  // mTrack is set exactly while attached. Before ConnectSource() the track is
+  // still being created and cannot call this yet.
+  MOZ_ASSERT(mDetached == !mTrack);
+  if (mDetached) {
+    return;
+  }
+  SetEnabled(mTrack->Enabled());
+}
+
+RefPtr<MediaStreamTrack::SourceProxy> AsyncTrackSourceProxy::Clone() {
+  MOZ_CRASH("TODO(Bug 1991619): clone() of a track transferred to a worker");
+}
+
+RefPtr<MediaStreamTrack::SourceProxy::ApplyConstraintsPromise>
+AsyncTrackSourceProxy::ApplyConstraints(
+    const MediaTrackConstraints& aConstraints, CallerType aCallerType) {
+  // TODO(Bug 1991619): Proxy to the original source through mHolder and
+  // resolve on this thread. Note that MediaStreamTrack::ApplyConstraints
+  // rejects before getting here when there is no window.
+  return ApplyConstraintsPromise::CreateAndReject(
+      MakeRefPtr<MediaMgrError>(MediaMgrError::Name::OverconstrainedError, ""),
+      __func__);
+}
+
+void AsyncTrackSourceProxy::OnMutedChanged() {
+  NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
+  if (mTrack) {
+    SourceProxy::MutedChanged(mTrack.get(), mMuted);
+  }
+}
+
+void AsyncTrackSourceProxy::OnEnded() {
+  NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
+  if (!mEnded) {
+    return;
+  }
+  if (mTrack) {
+    SourceProxy::OverrideEnded(mTrack.get());
+  }
+}
+
+void AsyncTrackSourceProxy::OnSourceCanonicalsChanged() {
+  NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
+  const SourceCanonicals& state = mSourceCanonicals.Ref();
+  if (!state.mSettings) {
+    return;
+  }
+  MOZ_ASSERT(!mSourceReady, "The sink's source is set once");
+  mSourceReady = true;
+  mSettings.Connect(state.mSettings);
+  mCapabilities.Connect(state.mCapabilities);
+}
+
+}  // namespace mozilla::dom
+
+#undef LOG

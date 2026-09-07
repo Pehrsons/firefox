@@ -6,6 +6,7 @@
 
 #include "MediaTrackGraph.h"
 #include "mozilla/Logging.h"
+#include "nsThreadUtils.h"
 
 extern mozilla::LazyLogModule gMediaStreamTrackLog;
 #define LOG(type, ...) \
@@ -16,6 +17,7 @@ namespace mozilla::dom {
 /* static */
 already_AddRefed<GraphTrackHolder> GraphTrackHolder::Create(
     mozilla::MediaTrack* aInputTrack, MediaTrackGraph* aGraph) {
+  MOZ_ASSERT(NS_IsMainThread());
   MOZ_ASSERT(aInputTrack);
   MOZ_ASSERT(aGraph);
   // Even if the input track is destroyed we need a graph track so that methods
@@ -31,16 +33,19 @@ already_AddRefed<GraphTrackHolder> GraphTrackHolder::Create(
 GraphTrackHolder::GraphTrackHolder(already_AddRefed<ProcessedMediaTrack> aTrack,
                                    already_AddRefed<MediaInputPort> aPort)
     : mTrack(aTrack), mPort(aPort) {
+  MOZ_ASSERT(mTrack && mPort);
   LOG(LogLevel::Info, ("GraphTrackHolder {} created with graph track {}",
                        fmt::ptr(this), fmt::ptr(mTrack.get())));
 }
 
 GraphTrackHolder::~GraphTrackHolder() {
+  MOZ_ASSERT(NS_IsMainThread());
   LOG(LogLevel::Debug, ("GraphTrackHolder {} destroyed", fmt::ptr(this)));
-  MOZ_ASSERT(!mTrack, "The owner must Shutdown() the holder");
+  Shutdown();
 }
 
 void GraphTrackHolder::Shutdown() {
+  MOZ_ASSERT(NS_IsMainThread());
   if (!mTrack) {
     return;
   }

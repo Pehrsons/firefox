@@ -34,12 +34,22 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
 /* static */
 already_AddRefed<SyncTrackSourceProxy> SyncTrackSourceProxy::Create(
     MediaStreamTrackSource* aSource) {
-  MOZ_ASSERT(NS_IsMainThread());
-  return do_AddRef(new SyncTrackSourceProxy(aSource));
+  return Create(aSource, nullptr);
 }
 
-SyncTrackSourceProxy::SyncTrackSourceProxy(MediaStreamTrackSource* aSource)
-    : mSource(aSource) {}
+/* static */
+already_AddRefed<SyncTrackSourceProxy> SyncTrackSourceProxy::Create(
+    MediaStreamTrackSource* aSource,
+    already_AddRefed<GraphTrackHolder> aHolder) {
+  MOZ_ASSERT(NS_IsMainThread());
+  return do_AddRef(new SyncTrackSourceProxy(aSource, std::move(aHolder)));
+}
+
+SyncTrackSourceProxy::SyncTrackSourceProxy(
+    MediaStreamTrackSource* aSource, already_AddRefed<GraphTrackHolder> aHolder)
+    : mSource(aSource), mHolder(aHolder) {
+  MOZ_ASSERT_IF(mHolder, mHolder->GraphTrack());
+}
 
 SyncTrackSourceProxy::~SyncTrackSourceProxy() { ShutdownHolder(); }
 
@@ -74,20 +84,31 @@ void SyncTrackSourceProxy::TrackEnabledChanged() {
   }
 }
 
+MediaStreamTrack::SourceProxy::TransferredSource
+SyncTrackSourceProxy::TransferSource(bool aMuted) {
+  MOZ_ASSERT(NS_IsMainThread());
+  // A track that has ended, or was created ended, has no holder to hand over,
+  // so it hands over an ended async sink only.
+  RefPtr<GraphTrackHolder> holder = std::move(mHolder);
+  RefPtr<AsyncTrackSourceSink> sink =
+      AsyncTrackSourceSink::Create(mSource, holder, Enabled(), aMuted);
+  return {std::move(sink), std::move(holder)};
+}
+
 RefPtr<MediaStreamTrack::SourceProxy> SyncTrackSourceProxy::Clone() {
   RefPtr<MediaStreamTrackSource> source = mSource->Clone();
   if (!source) {
     source = mSource;
   }
-  RefPtr<SyncTrackSourceProxy> proxy = Create(source);
   // Without a holder our track has ended, and so will the clone. The graph of
   // our graph track is alive, unlike that of an input track that may have been
   // destroyed.
+  RefPtr<GraphTrackHolder> holder;
   if (mHolder) {
-    proxy->mHolder = GraphTrackHolder::Create(source->Track(),
-                                              mHolder->GraphTrack()->Graph());
+    holder = GraphTrackHolder::Create(source->Track(),
+                                      mHolder->GraphTrack()->Graph());
   }
-  return proxy;
+  return Create(source, holder.forget());
 }
 
 nsIPrincipal* SyncTrackSourceProxy::GetPrincipal() const {

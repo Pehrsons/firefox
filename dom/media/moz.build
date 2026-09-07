@@ -265,6 +265,7 @@ EXPORTS.mozilla.dom += [
 UNIFIED_SOURCES += [
     "ADTSDecoder.cpp",
     "ADTSDemuxer.cpp",
+    "AsyncTrackSourceProxy.cpp",
     "AudioCaptureTrack.cpp",
     "AudioChannelFormat.cpp",
     "AudioCompactor.cpp",
@@ -449,6 +450,7 @@ FINAL_LIBRARY = "xul"
 SPHINX_TREES["/media"] = "docs"
 
 SOURCE_HEADERS += [
+    "AsyncTrackSourceProxy.h",
     "AudioCaptureTrack.h",
     "AudioGenerator.h",
     "AudioInputSource.h",

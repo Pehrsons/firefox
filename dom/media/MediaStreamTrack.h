@@ -5,7 +5,10 @@
 #ifndef MEDIASTREAMTRACK_H_
 #define MEDIASTREAMTRACK_H_
 
+#include <memory>
+
 #include "MediaEngineSource.h"
+#include "MediaSegment.h"
 #include "MediaTrackConstraints.h"
 #include "PerformanceRecorder.h"
 #include "PrincipalChangeObserver.h"
@@ -41,7 +44,9 @@ class MediaMgrError;
 
 namespace dom {
 
+class AsyncTrackSourceSink;
 class AudioStreamTrack;
+class GraphTrackHolder;
 class VideoStreamTrack;
 class RTCStatsTimestampMaker;
 enum class CallerType : uint32_t;
@@ -459,6 +464,14 @@ class MediaStreamTrackConsumer : public SupportsWeakPtr {
  *            *          -> t1
  *
  *   (*) is a copy of A's input track
+ *
+ * Only the main thread creates and destroys graph objects. The GraphTrackHolder
+ * that owns mTrack is owned by the track's source proxy, a SyncTrackSourceProxy
+ * or an AsyncTrackSourceProxy. When a track is transferred, the holder moves
+ * with it to the source proxy of the track on the other thread, together with
+ * a AsyncTrackSourceSink that keeps the real source alive. When the receiving
+ * source proxy is a SyncTrackSourceProxy, the AsyncTrackSourceSink is let go
+ * once the transfer is done.
  */
 // clang-format on
 class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
@@ -472,7 +485,11 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
    * What a MediaStreamTrack needs from its source. Each MediaStreamTrack has
    * its own SourceProxy, which lives on the thread of the track and talks to
    * the real MediaStreamTrackSource on its behalf. Only the main thread has
-   * real sources.
+   * real sources. A MediaStreamTrack on the main thread has a
+   * SyncTrackSourceProxy, which wraps the real source that the track shares
+   * with its clones. A track received on a worker has an AsyncTrackSourceProxy
+   * living on the worker thread, which proxies to the real source through the
+   * track's AsyncTrackSourceSink and GraphTrackHolder.
    */
   class SourceProxy : public nsISupports {
    public:
@@ -500,7 +517,7 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
      * Connect the source to aTrack, the live track this is the proxy of, so
      * that aTrack is told what the source tells its sinks. Returns the graph
      * track that aTrack represents: a new one, or for a clone the one that
-     * Clone() made.
+     * Clone() made. Null if there is none on this thread.
      */
     virtual ProcessedMediaTrack* ConnectSource(MediaStreamTrack* aTrack) = 0;
 
@@ -520,6 +537,25 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
      * it, otherwise the same real source, shared.
      */
     virtual RefPtr<SourceProxy> Clone() = 0;
+
+    /**
+     * What the track on the other thread is given of its source when a track is
+     * transferred. mSink is the async sink of the real source, which keeps it
+     * tied to the real source per the transfer steps. mHolder owns the graph
+     * track, which is not shut down when the track ends as part of the
+     * transfer.
+     */
+    struct TransferredSource {
+      RefPtr<AsyncTrackSourceSink> mSink;
+      RefPtr<GraphTrackHolder> mHolder;
+    };
+
+    /**
+     * Hands out the source of the track that is being transferred. aMuted is
+     * the muted state of the track, which the source does not expose itself.
+     * See AsyncTrackSourceSink and GraphTrackHolder.
+     */
+    virtual TransferredSource TransferSource(bool aMuted) = 0;
 
     virtual RefPtr<ApplyConstraintsPromise> ApplyConstraints(
         const MediaTrackConstraints& aConstraints, CallerType aCallerType) = 0;
@@ -543,6 +579,60 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
     }
   };
 
+  /**
+   * The data holder of the MediaStreamTrack transfer steps, see
+   * https://w3c.github.io/mediacapture-main/#transferable-mediastreamtrack
+   *
+   * Created by Transfer() on the transferring thread and consumed by
+   * FromTransferred() on the receiving thread. May be destroyed on any thread.
+   * Keeps the underlying source alive while it exists.
+   */
+  struct TransferredData final {
+    TransferredData(const nsAString& aId, MediaSegment::Type aKind,
+                    const nsAString& aLabel, MediaStreamTrackState aReadyState,
+                    bool aEnabled, bool aMuted,
+                    const MediaTrackConstraints& aConstraints,
+                    const MediaStreamTrackSourceSettings& aSettings,
+                    const MediaStreamTrackSourceCapabilities& aCapabilities,
+                    const nsAString& aDeviceId, const nsAString& aGroupId,
+                    MediaSourceEnum aMediaSource, bool aHasAlpha,
+                    already_AddRefed<AsyncTrackSourceSink> aSource,
+                    already_AddRefed<GraphTrackHolder> aHolder);
+    ~TransferredData();
+
+    // [[id]]
+    const nsString mId;
+    // [[kind]]
+    const MediaSegment::Type mKind;
+    // [[label]]
+    const nsString mLabel;
+    // [[readyState]]
+    const MediaStreamTrackState mReadyState;
+    // [[enabled]]
+    const bool mEnabled;
+    // [[muted]]
+    const bool mMuted;
+    // [[constraints]]
+    const MediaTrackConstraints mConstraints;
+    // [[contentHint]] is not implemented.
+
+    // Snapshots of source state for a track on another thread than the
+    // source, until its Mirrors of the source's Canonicals catch up.
+    const MediaStreamTrackSourceSettings mSettings;
+    const MediaStreamTrackSourceCapabilities mCapabilities;
+    const nsString mDeviceId;
+    const nsString mGroupId;
+    const MediaSourceEnum mMediaSource;
+    const bool mHasAlpha;
+
+    // The holder of the track's graph track. Declared before mSource so that it
+    // is destroyed after it, as mSource mirrors the graph track.
+    RefPtr<GraphTrackHolder> mHolder;
+    // [[source]]. The async sink of the underlying source, which keeps it alive
+    // and follows it for the track while it is transferred to another thread.
+    RefPtr<AsyncTrackSourceSink> mSource;
+  };
+
   NS_DECL_ISUPPORTS_INHERITED
   NS_DECL_CYCLE_COLLECTION_CLASS_INHERITED(MediaStreamTrack,
                                            DOMEventTargetHelper)
@@ -552,6 +642,30 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
 
   // The window of our global, or null for other globals.
   nsGlobalWindowInner* GetOwnerWindow() const;
+
+  /**
+   * WebIDL Func for MediaStreamTrack and MediaStreamTrackEvent, and through
+   * DOMMediaStream::IsExposed for MediaStream.
+   * Always exposed in Window. Exposed in DedicatedWorker only when the pref
+   * media.mediastreamtrack.transferable.enabled is set.
+   */
+  static bool IsExposed(JSContext* aCx, JSObject* aGlobal);
+
+  /**
+   * The MediaStreamTrack transfer steps. Returns nullptr if the track is
+   * detached, in which case the caller throws a DataCloneError. Detaches this
+   * track and sets its readyState to "ended" without stopping the source.
+   */
+  std::unique_ptr<TransferredData> Transfer();
+
+  /**
+   * The MediaStreamTrack transfer-receiving steps. Creates a track in aGlobal
+   * tied to the source of the transferred track, and takes the holder and the
+   * async sink out of aData. Returns nullptr if the receiving worker is
+   * shutting down.
+   */
+  static already_AddRefed<MediaStreamTrack> FromTransferred(
+      nsIGlobalObject* aGlobal, TransferredData* aData);
 
   virtual AudioStreamTrack* AsAudioStreamTrack() { return nullptr; }
   virtual VideoStreamTrack* AsVideoStreamTrack() { return nullptr; }
@@ -589,7 +703,9 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   bool Ended() const { return mReadyState == MediaStreamTrackState::Ended; }
 
   /**
-   * Get this track's principal.
+   * Get this track's principal. A track on a worker has no principal, so this
+   * returns null there. On workers, read principals from the PrincipalHandle
+   * of each frame in the MediaTrackGraph.
    */
   nsIPrincipal* GetPrincipal() const { return mPrincipal; }
 
@@ -793,7 +909,9 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   // The MediaTrack representing this MediaStreamTrack in the MediaTrackGraph.
   // Borrowed from the GraphTrackHolder of our source proxy, which guarantees it
   // is not destroyed until we end and call DisconnectSource() on the proxy.
-  // Given to us by ConnectSource(), if we're live.
+  // Given to us by ConnectSource(), if we're live. Null for a track on a
+  // worker, which borrows it from its AsyncTrackSourceProxy.
+  // TODO(Bug 1991619): That does not give it one yet.
   RefPtr<ProcessedMediaTrack> mTrack;
   RefPtr<SourceProxy> mSource;
   nsCOMPtr<nsIPrincipal> mPrincipal;
@@ -806,7 +924,12 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   MediaStreamTrackState mReadyState;
   bool mEnabled;
   bool mMuted;
+  // [[IsDetached]] per the transfer steps. Set by Transfer().
+  bool mIsDetached = false;
   dom::MediaTrackConstraints mConstraints;
+  // The owning thread. The main thread, or a worker thread's AbstractThread,
+  // see WorkerThreadPrimaryRunnable.
+  const RefPtr<AbstractThread> mOwningThread;
   WatchManager<MediaStreamTrack> mWatchManager;
   // Mirrors mTrack's ended state from the MediaTrackGraph while we're live.
   Mirror<bool> mTrackEnded;

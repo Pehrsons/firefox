@@ -4,6 +4,10 @@
 
 #include "MediaStreamTrack.h"
 
+#include <memory>
+
+#include "AsyncTrackSourceProxy.h"
+#include "AudioStreamTrack.h"
 #include "DOMMediaStream.h"
 #include "GraphTrackHolder.h"
 #include "MediaSegment.h"
@@ -12,11 +16,15 @@
 #include "MediaTrackGraphImpl.h"
 #include "MediaTrackListener.h"
 #include "SyncTrackSourceProxy.h"
+#include "VideoStreamTrack.h"
 #include "mozilla/AbstractThread.h"
 #include "mozilla/BasePrincipal.h"
+#include "mozilla/StaticPrefs_media.h"
 #include "mozilla/dom/Promise.h"
+#include "mozilla/dom/WorkerCommon.h"
 #include "nsContentUtils.h"
 #include "nsGlobalWindowInner.h"
+#include "nsIGlobalObject.h"
 #include "nsIUUIDGenerator.h"
 #include "nsServiceManagerUtils.h"
 #include "systemservices/MediaUtils.h"
@@ -100,11 +108,12 @@ MediaStreamTrack::MediaStreamTrack(nsIGlobalObject* aGlobal,
       mEnabled(true),
       mMuted(aMuted),
       mConstraints(aConstraints),
-      mWatchManager(this, AbstractThread::MainThread()),
-      mTrackEnded(AbstractThread::MainThread(), false,
-                  "MediaStreamTrack::mTrackEnded"),
-      mTrackPrincipalHandle(AbstractThread::MainThread(), PRINCIPAL_HANDLE_NONE,
+      mOwningThread(AbstractThread::GetCurrent()),
+      mWatchManager(this, mOwningThread),
+      mTrackEnded(mOwningThread, false, "MediaStreamTrack::mTrackEnded"),
+      mTrackPrincipalHandle(mOwningThread, PRINCIPAL_HANDLE_NONE,
                             "MediaStreamTrack::mTrackPrincipalHandle") {
+  MOZ_ASSERT(NS_IsMainThread() || IsCurrentThreadRunningWorker());
   nsresult rv;
   nsCOMPtr<nsIUUIDGenerator> uuidgen =
       do_GetService("@mozilla.org/uuid-generator;1", &rv);
@@ -126,7 +135,10 @@ void MediaStreamTrack::Init(SourceProxy* aSource) {
   if (Ended()) {
     return;
   }
-  SetGraphTrack(mSource->ConnectSource(this));
+  if (ProcessedMediaTrack* track = mSource->ConnectSource(this)) {
+    SetGraphTrack(track);
+  }
+  MOZ_ASSERT(NS_IsMainThread() == !!mTrack);
 }
 
 void MediaStreamTrack::SetGraphTrack(ProcessedMediaTrack* aTrack) {
@@ -188,6 +200,160 @@ JSObject* MediaStreamTrack::WrapObject(JSContext* aCx,
   return MediaStreamTrack_Binding::Wrap(aCx, this, aGivenProto);
 }
 
+/* static */
+bool MediaStreamTrack::IsExposed(JSContext* aCx, JSObject* aGlobal) {
+  // The exposure set restricts this to Window on the main thread.
+  return NS_IsMainThread() ||
+         StaticPrefs::media_mediastreamtrack_transferable_enabled();
+}
+
+MediaStreamTrack::TransferredData::TransferredData(
+    const nsAString& aId, MediaSegment::Type aKind, const nsAString& aLabel,
+    MediaStreamTrackState aReadyState, bool aEnabled, bool aMuted,
+    const MediaTrackConstraints& aConstraints,
+    const MediaStreamTrackSourceSettings& aSettings,
+    const MediaStreamTrackSourceCapabilities& aCapabilities,
+    const nsAString& aDeviceId, const nsAString& aGroupId,
+    MediaSourceEnum aMediaSource, bool aHasAlpha,
+    already_AddRefed<AsyncTrackSourceSink> aSource,
+    already_AddRefed<GraphTrackHolder> aHolder)
+    : mId(aId),
+      mKind(aKind),
+      mLabel(aLabel),
+      mReadyState(aReadyState),
+      mEnabled(aEnabled),
+      mMuted(aMuted),
+      mConstraints(aConstraints),
+      mSettings(aSettings),
+      mCapabilities(aCapabilities),
+      mDeviceId(aDeviceId),
+      mGroupId(aGroupId),
+      mMediaSource(aMediaSource),
+      mHasAlpha(aHasAlpha),
+      mHolder(aHolder),
+      mSource(aSource) {}
+
+MediaStreamTrack::TransferredData::~TransferredData() = default;
+
+std::unique_ptr<MediaStreamTrack::TransferredData>
+MediaStreamTrack::Transfer() {
+  NS_ASSERT_OWNINGTHREAD(MediaStreamTrack);
+  // https://w3c.github.io/mediacapture-main/#transferable-mediastreamtrack
+  // The MediaStreamTrack transfer steps, given value and dataHolder, are:
+
+  // 1. If value.[[IsDetached]] is true, throw a "DataCloneError" DOMException.
+  if (mIsDetached) {
+    return nullptr;
+  }
+
+  // 2. Set dataHolder.[[agentCluster]] to the surrounding agent's agent
+  //    cluster.
+  // Implicit. StructuredCloneHolder only allows the transfer within the
+  // process and when the clone data policy allows intra-cluster sharing.
+
+  // 3. Set dataHolder.[[id]] to value.id.
+  // 4. Set dataHolder.[[kind]] to value.kind.
+  // 5. Set dataHolder.[[label]] to value.label.
+  // 6. Set dataHolder.[[readyState]] to value.readyState.
+  // 7. Set dataHolder.[[enabled]] to value.enabled.
+  // 8. Set dataHolder.[[muted]] to value.muted.
+  // 9. Set dataHolder.[[source]] to value underlying source.
+  // 10. Set dataHolder.[[constraints]] to value active constraints.
+  // 11. Set dataHolder.[[contentHint]] to value application-set content hint.
+  //     contentHint is not implemented.
+  const nsString& label = GetSource().Label();
+  // The transferred track stays tied to its source through the async sink that
+  // our source hands over, live or ended, with the holder. The async sink
+  // registers with the real source before this track unregisters its sink, so
+  // that the real source keeps a sink.
+  SourceProxy::TransferredSource source = GetSource().TransferSource(mMuted);
+  auto data = std::make_unique<TransferredData>(
+      mID, AsAudioStreamTrack() ? MediaSegment::AUDIO : MediaSegment::VIDEO,
+      label, mReadyState, mEnabled, mMuted, mConstraints,
+      GetSource().Settings(), GetSource().Capabilities(),
+      GetSource().DeviceId(), GetSource().GroupId(),
+      GetSource().GetMediaSource(), GetSource().HasAlpha(),
+      source.mSink.forget(), source.mHolder.forget());
+
+  LOG(LogLevel::Info, ("MediaStreamTrack {} transferred", fmt::ptr(this)));
+
+  // 12. Set value.[[IsDetached]] to true.
+  mIsDetached = true;
+
+  // 13. Set value.[[ReadyState]] to "ended" (without stopping the underlying
+  //     source or firing an ended event).
+  // The async sink in the TransferredData created above keeps the source alive
+  // when unregistering this track's sink here. Consumers are notified like for
+  // Stop() so that a containing MediaStream updates its active state, unless
+  // the track had already ended and notified them.
+  const bool wasLive = !Ended();
+  SetReadyState(MediaStreamTrackState::Ended);
+  if (wasLive) {
+    NotifyEnded();
+  }
+
+  return data;
+}
+
+/* static */
+already_AddRefed<MediaStreamTrack> MediaStreamTrack::FromTransferred(
+    nsIGlobalObject* aGlobal, TransferredData* aData) {
+  MOZ_ASSERT(aGlobal);
+  // https://w3c.github.io/mediacapture-main/#transferable-mediastreamtrack
+  // The MediaStreamTrack transfer-receiving steps, given dataHolder and track,
+  // are:
+
+  // 1. If the surrounding agent's agent cluster is not
+  //    dataHolder.[[agentCluster]], then throw a "DataCloneError" DOMException.
+  // Implicit, see Transfer().
+
+  // 9. Initialize the underlying source of track to dataHolder.[[source]].
+  // Done up front since the track constructor needs the source.
+  RefPtr<SourceProxy> source;
+  if (NS_IsMainThread()) {
+    source = SyncTrackSourceProxy::Create(&aData->mSource->Source(),
+                                          aData->mHolder.forget());
+  } else {
+    source = AsyncTrackSourceProxy::Create(aData);
+    if (!source) {
+      return nullptr;
+    }
+  }
+
+  // 2. Initialize track.id to dataHolder.[[id]].
+  // 3. Initialize track.kind to dataHolder.[[kind]].
+  // 4. Initialize track.label to dataHolder.[[label]].
+  //    The label is that of the source, see MediaStreamTrack::GetLabel.
+  // 5. Initialize track.readyState to dataHolder.[[readyState]].
+  // 6. Initialize track.enabled to dataHolder.[[enabled]].
+  // 7. Initialize track.muted to dataHolder.[[muted]].
+  // 8. Set track application-set content hint to dataHolder.[[contentHint]].
+  //    contentHint is not implemented.
+  // 10. Set track's constraints to dataHolder.[[constraints]].
+  RefPtr<MediaStreamTrack> track;
+  if (aData->mKind == MediaSegment::AUDIO) {
+    track = AudioStreamTrack::Create(aGlobal, source, aData->mReadyState,
+                                     aData->mMuted, aData->mConstraints);
+  } else {
+    track = VideoStreamTrack::Create(aGlobal, source, aData->mReadyState,
+                                     aData->mMuted, aData->mConstraints);
+  }
+  track->AssignId(aData->mId);
+  track->SetEnabled(aData->mEnabled);
+
+  if (NS_IsMainThread()) {
+    // A live track has connected to the real source in Init(), which now stays
+    // alive without the async sink. An ended track did not connect.
+    aData->mSource->End();
+  }
+
+  LOG(LogLevel::Info,
+      ("MediaStreamTrack {} created from transfer, {}", fmt::ptr(track.get()),
+       NS_IsMainThread() ? "on the main thread"
+                         : "proxying to the main thread"));
+  return track.forget();
+}
+
 void MediaStreamTrack::GetId(nsAString& aID) const { aID = mID; }
 
 void MediaStreamTrack::SetEnabled(bool aEnabled) {
@@ -204,8 +370,11 @@ void MediaStreamTrack::SetEnabled(bool aEnabled) {
     return;
   }
 
-  mTrack->SetDisabledTrackMode(mEnabled ? DisabledTrackMode::ENABLED
-                                        : DisabledTrackMode::SILENCE_BLACK);
+  if (mTrack) {
+    // TODO(Bug 1991619): mTrack is null for tracks transferred to a worker.
+    mTrack->SetDisabledTrackMode(mEnabled ? DisabledTrackMode::ENABLED
+                                          : DisabledTrackMode::SILENCE_BLACK);
+  }
   NotifyEnabledChanged();
 }
 
@@ -274,6 +443,14 @@ already_AddRefed<Promise> MediaStreamTrack::ApplyConstraints(
     return nullptr;
   }
 
+  if (!GetOwnerWindow()) {
+    // TODO(Bug 1991619): Proxy applyConstraints() to the main thread for
+    // tracks transferred to a worker. MediaStreamError also needs a window.
+    promise->MaybeRejectWithNotSupportedError(
+        "applyConstraints() is not supported in workers yet");
+    return promise.forget();
+  }
+
   // Forward constraints to the source.
   //
   // After GetSource().ApplyConstraints succeeds (after it's been to
@@ -289,7 +466,7 @@ already_AddRefed<Promise> MediaStreamTrack::ApplyConstraints(
   GetSource()
       .ApplyConstraints(aConstraints, aCallerType)
       ->Then(
-          AbstractThread::MainThread(), __func__,
+          mOwningThread, __func__,
           [this, self, promise, aConstraints](bool aDummy) {
             nsGlobalWindowInner* window = GetOwnerWindow();
             if (!window || !window->IsCurrentInnerWindow()) {
@@ -309,6 +486,7 @@ already_AddRefed<Promise> MediaStreamTrack::ApplyConstraints(
 
 ProcessedMediaTrack* MediaStreamTrack::GetTrack() const {
   MOZ_DIAGNOSTIC_ASSERT(!Ended());
+  // TODO(Bug 1991619): Null for tracks transferred to a worker.
   return mTrack;
 }
 
@@ -341,6 +519,12 @@ void MediaStreamTrack::SetPrincipal(nsIPrincipal* aPrincipal) {
 }
 
 void MediaStreamTrack::PrincipalChanged() {
+  if (!NS_IsMainThread()) {
+    // TODO(Bug 1991619): Principals are main-thread objects. Tracks
+    // transferred to a worker will mirror the PrincipalHandle of their graph
+    // track's data instead.
+    return;
+  }
   mPendingPrincipal = GetSource().GetPrincipal();
   nsCOMPtr<nsIPrincipal> newPrincipal = mPrincipal;
   LOG(LogLevel::Info, ("MediaStreamTrack {} Principal changed on main thread "
@@ -388,7 +572,7 @@ void MediaStreamTrack::OnPrincipalHandleChanged() {
 }
 
 void MediaStreamTrack::MutedChanged(bool aNewState) {
-  MOZ_ASSERT(NS_IsMainThread());
+  NS_ASSERT_OWNINGTHREAD(MediaStreamTrack);
 
   /**
    * 4.3.1 Life-cycle and Media flow - Media flow
@@ -419,7 +603,7 @@ void MediaStreamTrack::MutedChanged(bool aNewState) {
 
 void MediaStreamTrack::ConstraintsChanged(
     const MediaTrackConstraints& aConstraints) {
-  MOZ_ASSERT(NS_IsMainThread());
+  NS_ASSERT_OWNINGTHREAD(MediaStreamTrack);
   mConstraints = aConstraints;
 }
 
@@ -451,6 +635,9 @@ void MediaStreamTrack::NotifyEnabledChanged() {
 
 bool MediaStreamTrack::AddPrincipalChangeObserver(
     PrincipalChangeObserver<MediaStreamTrack>* aObserver) {
+  MOZ_ASSERT(
+      NS_IsMainThread(),
+      "On workers principals must be read per frame, see GetPrincipal()");
   // XXX(Bug 1631371) Check if this should use a fallible operation as it
   // pretended earlier.
   mPrincipalChangeObservers.AppendElement(aObserver);
@@ -459,6 +646,9 @@ bool MediaStreamTrack::AddPrincipalChangeObserver(
 
 bool MediaStreamTrack::RemovePrincipalChangeObserver(
     PrincipalChangeObserver<MediaStreamTrack>* aObserver) {
+  MOZ_ASSERT(
+      NS_IsMainThread(),
+      "On workers principals must be read per frame, see GetPrincipal()");
   return mPrincipalChangeObservers.RemoveElement(aObserver);
 }
 
@@ -492,12 +682,21 @@ void MediaStreamTrack::SetReadyState(MediaStreamTrackState aState) {
 
   if (mReadyState == MediaStreamTrackState::Live &&
       aState == MediaStreamTrackState::Ended) {
-    // Stop borrowing mTrack before DisconnectSource() shuts the holder of
-    // mTrack down.
+    // Stop borrowing mTrack before DisconnectSource(). That may let the graph
+    // track's holder destroy it, and our mirrors and listeners must be gone
+    // from it on the graph thread by then.
     mWatchManager.Shutdown();
     mTrackEnded.DisconnectIfConnected();
     mTrackPrincipalHandle.DisconnectIfConnected();
-    mTrack = nullptr;
+    if (mTrack) {
+      for (const auto& listener : mTrackListeners) {
+        mTrack->RemoveListener(listener);
+      }
+      for (const auto& listener : mDirectTrackListeners) {
+        mTrack->RemoveDirectListener(listener);
+      }
+      mTrack = nullptr;
+    }
     if (mSource) {
       mSource->DisconnectSource();
     }
@@ -511,13 +710,13 @@ void MediaStreamTrack::OnTrackEnded() {
   MOZ_ASSERT(mTrackEnded);
   // OverrideEnded() fires "ended" synchronously to content JS after setting
   // [[ReadyState]], so call it from its own regular task.
-  AbstractThread::MainThread()->Dispatch(
-      NewRunnableMethod("MediaStreamTrack::OverrideEnded", this,
-                        &MediaStreamTrack::OverrideEnded));
+  mOwningThread->Dispatch(NewRunnableMethod("MediaStreamTrack::OverrideEnded",
+                                            this,
+                                            &MediaStreamTrack::OverrideEnded));
 }
 
 void MediaStreamTrack::OverrideEnded() {
-  MOZ_ASSERT(NS_IsMainThread());
+  NS_ASSERT_OWNINGTHREAD(MediaStreamTrack);
 
   if (Ended()) {
     return;
@@ -537,7 +736,8 @@ void MediaStreamTrack::AddListener(MediaTrackListener* aListener) {
                         fmt::ptr(this), fmt::ptr(aListener)));
   mTrackListeners.AppendElement(aListener);
 
-  if (Ended()) {
+  if (Ended() || !mTrack) {
+    // TODO(Bug 1991619): mTrack is null for tracks transferred to a worker.
     return;
   }
   mTrack->AddListener(aListener);
@@ -548,7 +748,8 @@ void MediaStreamTrack::RemoveListener(MediaTrackListener* aListener) {
                         fmt::ptr(this), fmt::ptr(aListener)));
   mTrackListeners.RemoveElement(aListener);
 
-  if (Ended()) {
+  if (Ended() || !mTrack) {
+    // TODO(Bug 1991619): mTrack is null for tracks transferred to a worker.
     return;
   }
   mTrack->RemoveListener(aListener);
@@ -562,7 +763,8 @@ void MediaStreamTrack::AddDirectListener(DirectMediaTrackListener* aListener) {
        fmt::ptr(aListener), fmt::ptr(mTrack.get())));
   mDirectTrackListeners.AppendElement(aListener);
 
-  if (Ended()) {
+  if (Ended() || !mTrack) {
+    // TODO(Bug 1991619): mTrack is null for tracks transferred to a worker.
     return;
   }
   mTrack->AddDirectListener(aListener);
@@ -575,7 +777,8 @@ void MediaStreamTrack::RemoveDirectListener(
        fmt::ptr(this), fmt::ptr(aListener), fmt::ptr(mTrack.get())));
   mDirectTrackListeners.RemoveElement(aListener);
 
-  if (Ended()) {
+  if (Ended() || !mTrack) {
+    // TODO(Bug 1991619): mTrack is null for tracks transferred to a worker.
     return;
   }
   mTrack->RemoveDirectListener(aListener);
