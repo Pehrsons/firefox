@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>A clone of an ended MediaStreamTrack in a dedicated worker can be transferred to the window</title>
+<link rel="help" href="https://w3c.github.io/mediacapture-main/#transferable-mediastreamtrack">
+<script src=/resources/testharness.js></script>
+<script src=/resources/testharnessreport.js></script>
+<script src=/resources/testdriver.js></script>
+<script src=/resources/testdriver-vendor.js></script>
+<script src=/mediacapture-streams/permission-helper.js></script>
+<script src=support/transfer-helper.js></script>
+<script>
+"use strict";
+
+promise_setup(() => setMediaPermission());
+
+function assertEndedClone(clone, before) {
+  assert_true(clone instanceof MediaStreamTrack, "is a MediaStreamTrack");
+  assert_equals(clone.readyState, "ended", "readyState");
+  assert_equals(clone.kind, before.kind, "kind");
+  assert_not_equals(clone.label, "", "has a label");
+  assert_equals(clone.label, before.label, "label");
+}
+
+for (const kind of ["video", "audio"]) {
+  promise_test(async t => {
+    const worker = await createWorker(t, TRACK_WORKER_SCRIPT);
+    const track = await getTrack(t, kind);
+    const before = await callWorker(worker, {type: "receive", track}, [track]);
+    const back = await callWorker(worker, {type: "transferOut"});
+    t.add_cleanup(() => back.stop());
+    assert_equals(back.readyState, "live", "live in the window");
+    const clone = await callWorker(worker, {type: "cloneAndTransferOut"});
+    assertEndedClone(clone, before);
+  }, `A ${kind} clone of a track transferred out of a worker transfers to the window ended`);
+
+  promise_test(async t => {
+    const worker = await createWorker(t, TRACK_WORKER_SCRIPT);
+    const track = await getTrack(t, kind);
+    const before = await callWorker(worker, {type: "receive", track}, [track]);
+    await callWorker(worker, {type: "stop"});
+    const clone = await callWorker(worker, {type: "cloneAndTransferOut"});
+    assertEndedClone(clone, before);
+  }, `A ${kind} clone of a track stopped in a worker transfers to the window ended`);
+}
+</script>
