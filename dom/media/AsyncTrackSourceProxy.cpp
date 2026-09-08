@@ -5,7 +5,7 @@
 #include "AsyncTrackSourceProxy.h"
 
 #include "MediaStreamError.h"
-#include "MediaTrackGraph.h"
+#include "MediaTrackGraphImpl.h"
 #include "mozilla/AbstractThread.h"
 #include "mozilla/AppShutdown.h"
 #include "mozilla/Logging.h"
@@ -134,7 +134,8 @@ already_AddRefed<AsyncTrackSourceProxy> AsyncTrackSourceProxy::Create(
   RefPtr<AsyncTrackSourceProxy> source = new AsyncTrackSourceProxy(
       aData->mSource.forget(), aData->mHolder.forget(), aData->mLabel,
       aData->mMediaSource, aData->mHasAlpha, aData->mMuted, aData->mSettings,
-      aData->mCapabilities, aData->mDeviceId, aData->mGroupId);
+      aData->mCapabilities, aData->mDeviceId, aData->mGroupId,
+      aData->mReady.forget());
 
   if (aData->mReadyState == MediaStreamTrackState::Ended) {
     // An ended track never registers with the source, so there is nothing to
@@ -156,7 +157,8 @@ AsyncTrackSourceProxy::AsyncTrackSourceProxy(
     MediaSourceEnum aMediaSource, bool aHasAlpha, bool aMuted,
     const MediaStreamTrackSourceSettings& aSettings,
     const MediaStreamTrackSourceCapabilities& aCapabilities,
-    const nsAString& aDeviceId, const nsAString& aGroupId)
+    const nsAString& aDeviceId, const nsAString& aGroupId,
+    already_AddRefed<GraphTrackPromise> aReady)
     : mHolder(aHolder),
       mSink(aSink),
       mOwningThread(AbstractThread::GetCurrent()),
@@ -172,7 +174,8 @@ AsyncTrackSourceProxy::AsyncTrackSourceProxy(
                         "AsyncTrackSourceProxy::mSourceCanonicals"),
       mSettings(mOwningThread, aSettings, "AsyncTrackSourceProxy::mSettings"),
       mCapabilities(mOwningThread, aCapabilities,
-                    "AsyncTrackSourceProxy::mCapabilities") {
+                    "AsyncTrackSourceProxy::mCapabilities"),
+      mReady(aReady) {
   MOZ_ASSERT(mSink);
   MOZ_ASSERT(IsCurrentThreadRunningWorker());
   LOG(LogLevel::Info,
@@ -180,7 +183,7 @@ AsyncTrackSourceProxy::AsyncTrackSourceProxy(
        fmt::ptr(this), fmt::ptr(mSink.get()), fmt::ptr(mHolder.get())));
 }
 
-AsyncTrackSourceProxy::~AsyncTrackSourceProxy() { DisconnectSource(); }
+AsyncTrackSourceProxy::~AsyncTrackSourceProxy() { DisconnectSource(nullptr); }
 
 bool AsyncTrackSourceProxy::Init(bool aEnabled) {
   NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
@@ -191,13 +194,25 @@ bool AsyncTrackSourceProxy::Init(bool aEnabled) {
         workerPrivate, "AsyncTrackSourceProxy", [self = RefPtr{this}] {
           LOG(LogLevel::Info, ("AsyncTrackSourceProxy {} worker is going away",
                                fmt::ptr(self.get())));
-          self->DisconnectSource();
+          // End our track from a regular task rather than from this
+          // WorkerControlRunnable, so that what it dispatches to the graph
+          // when disconnecting from it goes out in order with what
+          // DisconnectSource() dispatches. mWorkerRef keeps the worker running
+          // until DisconnectSource() has released it.
+          self->mOwningThread->Dispatch(NS_NewRunnableFunction(
+              "AsyncTrackSourceProxy::WorkerShutdown", [self] {
+                if (self->mTrack) {
+                  SourceProxy::OverrideEnded(self->mTrack.get());
+                }
+                MOZ_ASSERT(!self->mTrack);
+                self->DisconnectSource(nullptr);
+              }));
         });
     if (NS_WARN_IF(!workerRef)) {
       mDetached = true;
       return false;
     }
-    mWorkerRef = std::move(workerRef);
+    mWorkerRef = new ThreadSafeWorkerRef(workerRef);
   }
 
   SetEnabled(aEnabled);
@@ -231,18 +246,25 @@ AsyncTrackSourceProxy::TransferSource(bool aMuted) {
   return {mSink, std::move(mHolder)};
 }
 
-// TODO(Bug 1991619): A track on a worker thread cannot borrow its holder's
-// graph track yet.
-ProcessedMediaTrack* AsyncTrackSourceProxy::ConnectSource(
-    MediaStreamTrack* aTrack) {
+MediaStreamTrack::SourceProxy::ConnectedSource
+AsyncTrackSourceProxy::ConnectSource(MediaStreamTrack* aTrack) {
   NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
   MOZ_ASSERT(!mTrack);
-  MOZ_ASSERT(!mDetached);
+  if (mDetached) {
+    // The worker is shutting down. Our track never connects.
+    return {nullptr,
+            GraphTrackPromise::CreateAndReject(NS_ERROR_ABORT, __func__)};
+  }
   mTrack = aTrack;
-  return nullptr;
+  LOG(LogLevel::Debug,
+      ("AsyncTrackSourceProxy {} giving track {} to wait for its graph track",
+       fmt::ptr(this), fmt::ptr(aTrack)));
+  MOZ_ASSERT(mReady);
+  return {nullptr, std::move(mReady)};
 }
 
-void AsyncTrackSourceProxy::DisconnectSource() {
+void AsyncTrackSourceProxy::DisconnectSource(
+    ProcessedMediaTrack* aConnectedTrack) {
   NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
   if (mDetached) {
     MOZ_ASSERT(!mTrack);
@@ -260,26 +282,49 @@ void AsyncTrackSourceProxy::DisconnectSource() {
   mSettings.DisconnectIfConnected();
   mCapabilities.DisconnectIfConnected();
   if (!mSourceTransferred) {
-    // The dispatch fails only during shutdown, when the async sink and the
+    // The dispatch fails only during shutdown, when the sink and the
     // holder shut down with the graph anyway.
-    (void)NS_DispatchToMainThread(
-        NS_NewRunnableFunction("AsyncTrackSourceProxy::ShutdownSource",
-                               [sink = mSink, holder = std::move(mHolder)] {
-                                 sink->End();
-                                 if (holder) {
-                                   holder->Shutdown();
-                                 }
-                               }));
+    auto shutdownSource = [sink = mSink, holder = std::move(mHolder)] {
+      (void)NS_DispatchToMainThread(NS_NewRunnableFunction(
+          "AsyncTrackSourceProxy::ShutdownSource", [sink, holder] {
+            sink->End();
+            if (holder) {
+              holder->Shutdown();
+            }
+          }));
+    };
+    if (aConnectedTrack) {
+      // Shutting down the holder destroys the graph track our track borrowed.
+      // Its mirrors of it disconnect through a dispatch to the graph thread, so
+      // shut the holder down through a dispatch to the graph thread too, queued
+      // behind those. That guarantees the mirrors are gone from the graph track
+      // before it can be destroyed.
+      RefPtr<MediaTrackGraphImpl> graph = aConnectedTrack->GraphImpl();
+      // The graph runs this even if it is shutting down.
+      MOZ_ALWAYS_SUCCEEDS(graph->Dispatch(NS_NewRunnableFunction(
+          "AsyncTrackSourceProxy::ShutdownSource", shutdownSource)));
+    } else {
+      shutdownSource();
+    }
   }
   if (mWorkerRef) {
-    // Producers on other threads can dispatch updates to our mirrors until
-    // they have processed the disconnections above. Hold the worker until a
-    // round trip through each, queued behind those, is back on this thread.
-    InvokeAsync(AbstractThread::MainThread(), __func__,
-                [] { return GenericPromise::CreateAndResolve(true, __func__); })
-        ->Then(mOwningThread, __func__,
-               [workerRef = std::move(mWorkerRef)](
-                   const GenericPromise::ResolveOrRejectValue&) {});
+    // Producers on other threads, the graph thread for our track's mirror of
+    // the graph track, can dispatch updates to our mirrors until they have
+    // processed the disconnections above. Hold the worker until a round trip
+    // through each, queued behind those, is back on this thread.
+    auto roundTrip = [&](AbstractThread* aThread) {
+      InvokeAsync(
+          aThread, __func__,
+          [] { return GenericPromise::CreateAndResolve(true, __func__); })
+          ->Then(mOwningThread, __func__,
+                 [workerRef = mWorkerRef](
+                     const GenericPromise::ResolveOrRejectValue&) {});
+    };
+    roundTrip(AbstractThread::MainThread());
+    if (aConnectedTrack) {
+      roundTrip(aConnectedTrack->GraphImpl());
+    }
+    mWorkerRef = nullptr;
   }
 }
 
@@ -334,6 +379,8 @@ void AsyncTrackSourceProxy::OnSourceCanonicalsChanged() {
   }
   MOZ_ASSERT(!mSourceReady, "The sink's source is set once");
   mSourceReady = true;
+  LOG(LogLevel::Debug,
+      ("AsyncTrackSourceProxy {} source ready", fmt::ptr(this)));
   mSettings.Connect(state.mSettings);
   mCapabilities.Connect(state.mCapabilities);
 }

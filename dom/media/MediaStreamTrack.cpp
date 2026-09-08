@@ -135,21 +135,60 @@ void MediaStreamTrack::Init(SourceProxy* aSource) {
   if (Ended()) {
     return;
   }
-  if (ProcessedMediaTrack* track = mSource->ConnectSource(this)) {
-    SetGraphTrack(track);
-  }
+  SourceProxy::ConnectedSource connected = mSource->ConnectSource(this);
+  mTrack = connected.mGraphTrack;
   MOZ_ASSERT(NS_IsMainThread() == !!mTrack);
+  if (!connected.mReady) {
+    ConnectGraphTrack(/* aInherited = */ false);
+    return;
+  }
+  LOG(LogLevel::Debug,
+      ("MediaStreamTrack {} waiting for its graph track", fmt::ptr(this)));
+  mPendingReady = connected.mReady;
+  // Disconnected when we end.
+  connected.mReady
+      ->Then(
+          mOwningThread, __func__,
+          [self = RefPtr(this)](const RefPtr<ProcessedMediaTrack>& aTrack) {
+            self->mReadyRequest.Complete();
+            self->mPendingReady = nullptr;
+            MOZ_ASSERT(!self->mTrack || self->mTrack == aTrack);
+            self->mTrack = aTrack;
+            self->ConnectGraphTrack(/* aInherited = */ true);
+          },
+          [self = RefPtr(this)] {
+            // The graph track never became available. We stay unconnected
+            // until we end. mPendingReady is kept for Transfer().
+            self->mReadyRequest.Complete();
+          })
+      ->Track(mReadyRequest);
 }
 
-void MediaStreamTrack::SetGraphTrack(ProcessedMediaTrack* aTrack) {
-  MOZ_ASSERT(aTrack);
-  MOZ_ASSERT(!mTrack);
-  mTrack = aTrack;
+void MediaStreamTrack::ConnectGraphTrack(bool aInherited) {
+  NS_ASSERT_OWNINGTHREAD(MediaStreamTrack);
+  MOZ_ASSERT(mTrack);
+  MOZ_ASSERT(!mTrackConnected);
+  MOZ_ASSERT(!Ended());
+  mTrackConnected = true;
   mTrackEnded.Connect(&mTrack->CanonicalEnded());
   mWatchManager.Watch(mTrackEnded, &MediaStreamTrack::OnTrackEnded);
-  mTrackPrincipalHandle.Connect(&mTrack->CanonicalPrincipalHandle());
-  mWatchManager.Watch(mTrackPrincipalHandle,
-                      &MediaStreamTrack::OnPrincipalHandleChanged);
+  // Off the main thread, only the ended state is mirrored. TODO(Bug 1991619):
+  // Add listeners to mTrack and apply our disabled mode to it there too.
+  if (NS_IsMainThread()) {
+    mTrackPrincipalHandle.Connect(&mTrack->CanonicalPrincipalHandle());
+    mWatchManager.Watch(mTrackPrincipalHandle,
+                        &MediaStreamTrack::OnPrincipalHandleChanged);
+    if (!mEnabled || aInherited) {
+      mTrack->SetDisabledTrackMode(mEnabled ? DisabledTrackMode::ENABLED
+                                            : DisabledTrackMode::SILENCE_BLACK);
+    }
+    for (const auto& listener : mTrackListeners) {
+      mTrack->AddListener(listener);
+    }
+    for (const auto& listener : mDirectTrackListeners) {
+      mTrack->AddDirectListener(listener);
+    }
+  }
 }
 
 MediaStreamTrack::~MediaStreamTrack() { Destroy(); }
@@ -216,7 +255,8 @@ MediaStreamTrack::TransferredData::TransferredData(
     const nsAString& aDeviceId, const nsAString& aGroupId,
     MediaSourceEnum aMediaSource, bool aHasAlpha,
     already_AddRefed<AsyncTrackSourceSink> aSource,
-    already_AddRefed<GraphTrackHolder> aHolder)
+    already_AddRefed<GraphTrackHolder> aHolder,
+    already_AddRefed<GraphTrackPromise> aReady)
     : mId(aId),
       mKind(aKind),
       mLabel(aLabel),
@@ -231,7 +271,8 @@ MediaStreamTrack::TransferredData::TransferredData(
       mMediaSource(aMediaSource),
       mHasAlpha(aHasAlpha),
       mHolder(aHolder),
-      mSource(aSource) {}
+      mSource(aSource),
+      mReady(aReady) {}
 
 MediaStreamTrack::TransferredData::~TransferredData() = default;
 
@@ -267,13 +308,30 @@ MediaStreamTrack::Transfer() {
   // registers with the real source before this track unregisters its sink, so
   // that the real source keeps a sink.
   SourceProxy::TransferredSource source = GetSource().TransferSource(mMuted);
+  // The transferred track keeps borrowing our graph track, which an ended
+  // track no longer has. The receiving track must not do anything to it before
+  // what we queued for the graph from this thread, like disconnecting our
+  // mirrors, has run, so it waits for a promise resolved from the graph, which
+  // the holder waits for too. If we have not connected to the graph track yet
+  // we have queued nothing, and the promise we are waiting for ourselves stands
+  // for what was queued before us. It is passed on without making the holder
+  // wait for it, as it may be the holder's own Available().
+  RefPtr<ProcessedMediaTrack> graphTrack = mTrack;
+  RefPtr<GraphTrackPromise> ready = mPendingReady;
+  MozPromiseHolder<GraphTrackPromise> readyToResolve;
+  if (!ready && mTrackConnected) {
+    MOZ_ASSERT(source.mHolder, "A live track has a holder");
+    ready = readyToResolve.Ensure(__func__);
+    source.mHolder->SetFence(ready);
+  }
+  MOZ_ASSERT(Ended() || ready);
   auto data = std::make_unique<TransferredData>(
       mID, AsAudioStreamTrack() ? MediaSegment::AUDIO : MediaSegment::VIDEO,
       label, mReadyState, mEnabled, mMuted, mConstraints,
       GetSource().Settings(), GetSource().Capabilities(),
       GetSource().DeviceId(), GetSource().GroupId(),
       GetSource().GetMediaSource(), GetSource().HasAlpha(),
-      source.mSink.forget(), source.mHolder.forget());
+      source.mSink.forget(), source.mHolder.forget(), ready.forget());
 
   LOG(LogLevel::Info, ("MediaStreamTrack {} transferred", fmt::ptr(this)));
 
@@ -290,6 +348,18 @@ MediaStreamTrack::Transfer() {
   SetReadyState(MediaStreamTrackState::Ended);
   if (wasLive) {
     NotifyEnded();
+  }
+
+  if (!readyToResolve.IsEmpty()) {
+    // Everything we queued for the graph from this thread until now, like
+    // disconnecting our mirrors, is queued ahead of this. The graph runs it
+    // also when it is shutting down.
+    MOZ_ALWAYS_SUCCEEDS(
+        graphTrack->GraphImpl()->Dispatch(NS_NewRunnableFunction(
+            "MediaStreamTrack::TransferReady",
+            [readyToResolve = std::move(readyToResolve), graphTrack]() mutable {
+              readyToResolve.Resolve(graphTrack, __func__);
+            })));
   }
 
   return data;
@@ -312,7 +382,8 @@ already_AddRefed<MediaStreamTrack> MediaStreamTrack::FromTransferred(
   RefPtr<SourceProxy> source;
   if (NS_IsMainThread()) {
     source = SyncTrackSourceProxy::Create(&aData->mSource->Source(),
-                                          aData->mHolder.forget());
+                                          aData->mHolder.forget(),
+                                          aData->mReady.forget());
   } else {
     source = AsyncTrackSourceProxy::Create(aData);
     if (!source) {
@@ -370,8 +441,8 @@ void MediaStreamTrack::SetEnabled(bool aEnabled) {
     return;
   }
 
-  if (mTrack) {
-    // TODO(Bug 1991619): mTrack is null for tracks transferred to a worker.
+  // TODO(Bug 1991619): Apply the disabled mode to mTrack off the main thread.
+  if (mTrackConnected && NS_IsMainThread()) {
     mTrack->SetDisabledTrackMode(mEnabled ? DisabledTrackMode::ENABLED
                                           : DisabledTrackMode::SILENCE_BLACK);
   }
@@ -486,7 +557,8 @@ already_AddRefed<Promise> MediaStreamTrack::ApplyConstraints(
 
 ProcessedMediaTrack* MediaStreamTrack::GetTrack() const {
   MOZ_DIAGNOSTIC_ASSERT(!Ended());
-  // TODO(Bug 1991619): Null for tracks transferred to a worker.
+  // Null for a track on another thread until its holder's graph track is
+  // available, see Init().
   return mTrack;
 }
 
@@ -520,9 +592,7 @@ void MediaStreamTrack::SetPrincipal(nsIPrincipal* aPrincipal) {
 
 void MediaStreamTrack::PrincipalChanged() {
   if (!NS_IsMainThread()) {
-    // TODO(Bug 1991619): Principals are main-thread objects. Tracks
-    // transferred to a worker will mirror the PrincipalHandle of their graph
-    // track's data instead.
+    // A track on a worker has no principal, see GetPrincipal().
     return;
   }
   mPendingPrincipal = GetSource().GetPrincipal();
@@ -686,19 +756,24 @@ void MediaStreamTrack::SetReadyState(MediaStreamTrackState aState) {
     // track's holder destroy it, and our mirrors and listeners must be gone
     // from it on the graph thread by then.
     mWatchManager.Shutdown();
+    mReadyRequest.DisconnectIfExists();
+    mPendingReady = nullptr;
     mTrackEnded.DisconnectIfConnected();
     mTrackPrincipalHandle.DisconnectIfConnected();
-    if (mTrack) {
+    RefPtr<ProcessedMediaTrack> connectedTrack;
+    if (mTrackConnected) {
+      connectedTrack = mTrack;
       for (const auto& listener : mTrackListeners) {
         mTrack->RemoveListener(listener);
       }
       for (const auto& listener : mDirectTrackListeners) {
         mTrack->RemoveDirectListener(listener);
       }
-      mTrack = nullptr;
+      mTrackConnected = false;
     }
+    mTrack = nullptr;
     if (mSource) {
-      mSource->DisconnectSource();
+      mSource->DisconnectSource(connectedTrack);
     }
   }
 
@@ -706,7 +781,7 @@ void MediaStreamTrack::SetReadyState(MediaStreamTrackState aState) {
 }
 
 void MediaStreamTrack::OnTrackEnded() {
-  MOZ_ASSERT(NS_IsMainThread());
+  NS_ASSERT_OWNINGTHREAD(MediaStreamTrack);
   MOZ_ASSERT(mTrackEnded);
   // OverrideEnded() fires "ended" synchronously to content JS after setting
   // [[ReadyState]], so call it from its own regular task.
@@ -736,8 +811,9 @@ void MediaStreamTrack::AddListener(MediaTrackListener* aListener) {
                         fmt::ptr(this), fmt::ptr(aListener)));
   mTrackListeners.AppendElement(aListener);
 
-  if (Ended() || !mTrack) {
-    // TODO(Bug 1991619): mTrack is null for tracks transferred to a worker.
+  if (Ended() || !mTrackConnected || !NS_IsMainThread()) {
+    // TODO(Bug 1991619): A track borrowing its graph track from another
+    // thread's holder cannot talk to it yet.
     return;
   }
   mTrack->AddListener(aListener);
@@ -748,8 +824,7 @@ void MediaStreamTrack::RemoveListener(MediaTrackListener* aListener) {
                         fmt::ptr(this), fmt::ptr(aListener)));
   mTrackListeners.RemoveElement(aListener);
 
-  if (Ended() || !mTrack) {
-    // TODO(Bug 1991619): mTrack is null for tracks transferred to a worker.
+  if (Ended() || !mTrackConnected || !NS_IsMainThread()) {
     return;
   }
   mTrack->RemoveListener(aListener);
@@ -763,8 +838,9 @@ void MediaStreamTrack::AddDirectListener(DirectMediaTrackListener* aListener) {
        fmt::ptr(aListener), fmt::ptr(mTrack.get())));
   mDirectTrackListeners.AppendElement(aListener);
 
-  if (Ended() || !mTrack) {
-    // TODO(Bug 1991619): mTrack is null for tracks transferred to a worker.
+  if (Ended() || !mTrackConnected || !NS_IsMainThread()) {
+    // TODO(Bug 1991619): A track borrowing its graph track from another
+    // thread's holder cannot talk to it yet.
     return;
   }
   mTrack->AddDirectListener(aListener);
@@ -777,8 +853,7 @@ void MediaStreamTrack::RemoveDirectListener(
        fmt::ptr(this), fmt::ptr(aListener), fmt::ptr(mTrack.get())));
   mDirectTrackListeners.RemoveElement(aListener);
 
-  if (Ended() || !mTrack) {
-    // TODO(Bug 1991619): mTrack is null for tracks transferred to a worker.
+  if (Ended() || !mTrackConnected || !NS_IsMainThread()) {
     return;
   }
   mTrack->RemoveDirectListener(aListener);

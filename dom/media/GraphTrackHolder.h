@@ -5,7 +5,9 @@
 #ifndef DOM_MEDIA_GRAPHTRACKHOLDER_H_
 #define DOM_MEDIA_GRAPHTRACKHOLDER_H_
 
+#include "mozilla/MozPromise.h"
 #include "mozilla/RefPtr.h"
+#include "mozilla/dom/MediaStreamTrack.h"
 #include "nsThreadUtils.h"
 
 namespace mozilla {
@@ -30,11 +32,19 @@ namespace dom {
  *
  * The holder is refcounted thread-safely, may be AddRefed and Released on any
  * thread and is destroyed on the main thread when the last reference is
- * released. Everything else is main thread only.
+ * released. Available() may be called on any thread. Everything else is main
+ * thread only.
  *
  * The graph track is destroyed in Shutdown() and the destructor, so the
  * MediaStreamTrack borrowing it can rely on it until its owner shuts the holder
  * down.
+ *
+ * What the previous owner of a transferred holder queued for the graph track
+ * from its own thread, like disconnecting mirrors, may not have reached the
+ * MediaTrackGraph when the holder is shut down by the next owner, and the graph
+ * track must not be destroyed before. A transferring track therefore gives the
+ * holder a fence, see SetFence(), which Shutdown() waits for, and which keeps
+ * the holder alive.
  */
 class GraphTrackHolder final {
  public:
@@ -51,7 +61,17 @@ class GraphTrackHolder final {
       mozilla::MediaTrack* aInputTrack, MediaTrackGraph* aGraph);
 
   /**
-   * Destroys the graph track. Idempotent. The owner keeps its reference.
+   * Makes the holder wait for aFence to settle before destroying the graph
+   * track, and stay alive until then. The track that the holder is transferred
+   * from ensures that aFence resolves after what it queued for the graph track.
+   * Not the holder's own Available(). Any thread. Replaces an earlier fence, as
+   * the transferring track's fence resolves after that.
+   */
+  void SetFence(GraphTrackPromise* aFence);
+
+  /**
+   * Destroys the graph track, once the fence has resolved if there is one.
+   * Idempotent. The owner keeps its reference.
    */
   void Shutdown();
 
@@ -64,10 +84,17 @@ class GraphTrackHolder final {
     return mTrack;
   }
 
+  /**
+   * Resolved with the graph track on creation. Any thread.
+   */
+  RefPtr<GraphTrackPromise> Available() const { return mAvailable; }
+
  private:
   GraphTrackHolder(already_AddRefed<ProcessedMediaTrack> aTrack,
                    already_AddRefed<MediaInputPort> aPort);
   ~GraphTrackHolder();
+
+  void OnFenceSettled();
 
   // The MediaTrack representing the MediaStreamTrack in the MediaTrackGraph,
   // which it borrows. Set on creation. Owned by us. Destroyed only in
@@ -76,6 +103,12 @@ class GraphTrackHolder final {
   // The MediaInputPort connecting the input track to mTrack. Set on
   // creation. Owned by us. Destroyed only in Shutdown().
   RefPtr<MediaInputPort> mPort;
+  // Immutable. See Available().
+  const RefPtr<GraphTrackPromise> mAvailable;
+  // Pending until the previous owner's operations on mTrack have reached the
+  // MediaTrackGraph, see SetFence(), and our request for it.
+  RefPtr<GraphTrackPromise> mFence;
+  MozPromiseRequestHolder<GraphTrackPromise> mFenceRequest;
 };
 
 }  // namespace dom

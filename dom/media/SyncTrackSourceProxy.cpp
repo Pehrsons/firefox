@@ -39,10 +39,13 @@ already_AddRefed<SyncTrackSourceProxy> SyncTrackSourceProxy::Create(
 
 /* static */
 already_AddRefed<SyncTrackSourceProxy> SyncTrackSourceProxy::Create(
-    MediaStreamTrackSource* aSource,
-    already_AddRefed<GraphTrackHolder> aHolder) {
+    MediaStreamTrackSource* aSource, already_AddRefed<GraphTrackHolder> aHolder,
+    already_AddRefed<GraphTrackPromise> aReady) {
   MOZ_ASSERT(NS_IsMainThread());
-  return do_AddRef(new SyncTrackSourceProxy(aSource, std::move(aHolder)));
+  RefPtr<SyncTrackSourceProxy> proxy =
+      new SyncTrackSourceProxy(aSource, std::move(aHolder));
+  proxy->mReady = aReady;
+  return proxy.forget();
 }
 
 SyncTrackSourceProxy::SyncTrackSourceProxy(
@@ -53,8 +56,8 @@ SyncTrackSourceProxy::SyncTrackSourceProxy(
 
 SyncTrackSourceProxy::~SyncTrackSourceProxy() { ShutdownHolder(); }
 
-ProcessedMediaTrack* SyncTrackSourceProxy::ConnectSource(
-    MediaStreamTrack* aTrack) {
+MediaStreamTrack::SourceProxy::ConnectedSource
+SyncTrackSourceProxy::ConnectSource(MediaStreamTrack* aTrack) {
   MOZ_ASSERT(NS_IsMainThread());
   MOZ_ASSERT(!aTrack->Ended());
   MOZ_ASSERT(!mTrack);
@@ -67,10 +70,10 @@ ProcessedMediaTrack* SyncTrackSourceProxy::ConnectSource(
                "A new track is created while its input track is live");
     mHolder = GraphTrackHolder::Create(inputTrack, inputTrack->Graph());
   }
-  return mHolder->GraphTrack();
+  return {mHolder->GraphTrack(), std::move(mReady)};
 }
 
-void SyncTrackSourceProxy::DisconnectSource() {
+void SyncTrackSourceProxy::DisconnectSource(ProcessedMediaTrack*) {
   MOZ_ASSERT(NS_IsMainThread());
   mTrack = nullptr;
   ShutdownHolder();

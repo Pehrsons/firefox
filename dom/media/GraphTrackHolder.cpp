@@ -5,6 +5,7 @@
 #include "GraphTrackHolder.h"
 
 #include "MediaTrackGraph.h"
+#include "mozilla/AbstractThread.h"
 #include "mozilla/Logging.h"
 #include "nsThreadUtils.h"
 
@@ -13,6 +14,15 @@ extern mozilla::LazyLogModule gMediaStreamTrackLog;
   MOZ_LOG_FMT(gMediaStreamTrackLog, type, MOZ_LOG_EXPAND_ARGS __VA_ARGS__)
 
 namespace mozilla::dom {
+
+static void DestroyGraphObjects(ProcessedMediaTrack* aTrack,
+                                MediaInputPort* aPort) {
+  MOZ_ASSERT(NS_IsMainThread());
+  LOG(LogLevel::Info,
+      ("GraphTrackHolder destroying graph track {}", fmt::ptr(aTrack)));
+  aPort->Destroy();
+  aTrack->Destroy();
+}
 
 /* static */
 already_AddRefed<GraphTrackHolder> GraphTrackHolder::Create(
@@ -32,7 +42,9 @@ already_AddRefed<GraphTrackHolder> GraphTrackHolder::Create(
 
 GraphTrackHolder::GraphTrackHolder(already_AddRefed<ProcessedMediaTrack> aTrack,
                                    already_AddRefed<MediaInputPort> aPort)
-    : mTrack(aTrack), mPort(aPort) {
+    : mTrack(aTrack),
+      mPort(aPort),
+      mAvailable(GraphTrackPromise::CreateAndResolve(mTrack, __func__)) {
   MOZ_ASSERT(mTrack && mPort);
   LOG(LogLevel::Info, ("GraphTrackHolder {} created with graph track {}",
                        fmt::ptr(this), fmt::ptr(mTrack.get())));
@@ -44,17 +56,56 @@ GraphTrackHolder::~GraphTrackHolder() {
   Shutdown();
 }
 
+void GraphTrackHolder::SetFence(GraphTrackPromise* aFence) {
+  MOZ_ASSERT(aFence);
+  if (!NS_IsMainThread()) {
+    // The dispatch fails only during shutdown, when the graph is shut down and
+    // there is nothing left to wait for.
+    (void)NS_DispatchToMainThread(
+        NS_NewRunnableFunction("GraphTrackHolder::SetFence",
+                               [self = RefPtr(this), fence = RefPtr(aFence)] {
+                                 self->SetFence(fence);
+                               }));
+    return;
+  }
+  MOZ_ASSERT(mTrack, "A holder is not shut down while its track is live");
+  MOZ_ASSERT(aFence != mAvailable);
+  mFenceRequest.DisconnectIfExists();
+  mFence = aFence;
+  // Keeps us alive until the fence has resolved.
+  mFence
+      ->Then(AbstractThread::MainThread(), __func__,
+             [self = RefPtr(this)](
+                 const GraphTrackPromise::ResolveOrRejectValue&) {
+               self->OnFenceSettled();
+             })
+      ->Track(mFenceRequest);
+}
+
+void GraphTrackHolder::OnFenceSettled() {
+  MOZ_ASSERT(NS_IsMainThread());
+  mFenceRequest.Complete();
+  mFence = nullptr;
+}
+
 void GraphTrackHolder::Shutdown() {
   MOZ_ASSERT(NS_IsMainThread());
   if (!mTrack) {
     return;
   }
-  LOG(LogLevel::Info, ("GraphTrackHolder {} destroying graph track {}",
-                       fmt::ptr(this), fmt::ptr(mTrack.get())));
-  mPort->Destroy();
-  mTrack->Destroy();
-  mPort = nullptr;
-  mTrack = nullptr;
+  RefPtr<ProcessedMediaTrack> track = std::move(mTrack);
+  RefPtr<MediaInputPort> port = std::move(mPort);
+  if (!mFence) {
+    DestroyGraphObjects(track, port);
+    return;
+  }
+  LOG(LogLevel::Info, ("GraphTrackHolder {} waiting for its fence to destroy "
+                       "graph track {}",
+                       fmt::ptr(this), fmt::ptr(track.get())));
+  mFence->Then(AbstractThread::MainThread(), __func__,
+               [track, port](const GraphTrackPromise::ResolveOrRejectValue&) {
+                 DestroyGraphObjects(track, port);
+               });
 }
 
 }  // namespace mozilla::dom

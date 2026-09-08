@@ -14,6 +14,7 @@
 #include "PrincipalChangeObserver.h"
 #include "PrincipalHandle.h"
 #include "mozilla/DOMEventTargetHelper.h"
+#include "mozilla/MozPromise.h"
 #include "mozilla/StateMirroring.h"
 #include "mozilla/StateWatching.h"
 #include "mozilla/WeakPtr.h"
@@ -53,6 +54,13 @@ enum class CallerType : uint32_t;
 
 using MediaStreamTrackSourceSettings = MediaEngineSourceSettings;
 using MediaStreamTrackSourceCapabilities = MediaEngineSourceCapabilities;
+
+/**
+ * Resolves with a graph track once its waiter may use it. See
+ * GraphTrackHolder::Available() and TransferredData::mReady.
+ */
+using GraphTrackPromise =
+    MozPromise<RefPtr<ProcessedMediaTrack>, nsresult, false>;
 
 /**
  * Common interface through which a MediaStreamTrack can communicate with its
@@ -514,17 +522,30 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
     virtual const MediaStreamTrackSourceCapabilities& Capabilities() const = 0;
 
     /**
-     * Connect the source to aTrack, the live track this is the proxy of, so
-     * that aTrack is told what the source tells its sinks. Returns the graph
-     * track that aTrack represents: a new one, or for a clone the one that
-     * Clone() made. Null if there is none on this thread.
+     * What a track gets when it connects to its source. mGraphTrack is null if
+     * the proxy cannot give it on the thread of the track. mReady resolves
+     * with the graph track once the track may use it, which is when what its
+     * previous user queued for it has run. It is null only for a graph track
+     * that nobody used before.
      */
-    virtual ProcessedMediaTrack* ConnectSource(MediaStreamTrack* aTrack) = 0;
+    struct ConnectedSource {
+      RefPtr<ProcessedMediaTrack> mGraphTrack;
+      RefPtr<GraphTrackPromise> mReady;
+    };
 
     /**
-     * Disconnect the MediaStreamTrack.
+     * Connect aTrack, the live track this is the proxy of, to the source via
+     * this proxy, so that it is told what the source tells its sinks. Returns
+     * what it needs to borrow its graph track. If mGraphTrack is null, the
+     * track gets its graph track when mReady resolves.
      */
-    virtual void DisconnectSource() = 0;
+    virtual ConnectedSource ConnectSource(MediaStreamTrack* aTrack) = 0;
+
+    /**
+     * Disconnect the MediaStreamTrack. aConnectedTrack is the graph track that
+     * it had connected to, i.e., mirrored the state of, or null if it had not.
+     */
+    virtual void DisconnectSource(ProcessedMediaTrack* aConnectedTrack) = 0;
 
     /**
      * Called by the MediaStreamTrack when its enabled state changed.
@@ -584,7 +605,8 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
    * https://w3c.github.io/mediacapture-main/#transferable-mediastreamtrack
    *
    * Created by Transfer() on the transferring thread and consumed by
-   * FromTransferred() on the receiving thread. May be destroyed on any thread.
+   * FromTransferred() on the receiving thread, which takes mHolder, mSource and
+   * mReady. May be destroyed on any thread.
    * Keeps the underlying source alive while it exists.
    */
   struct TransferredData final {
@@ -597,7 +619,8 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
                     const nsAString& aDeviceId, const nsAString& aGroupId,
                     MediaSourceEnum aMediaSource, bool aHasAlpha,
                     already_AddRefed<AsyncTrackSourceSink> aSource,
-                    already_AddRefed<GraphTrackHolder> aHolder);
+                    already_AddRefed<GraphTrackHolder> aHolder,
+                    already_AddRefed<GraphTrackPromise> aReady);
     ~TransferredData();
 
     // [[id]]
@@ -625,12 +648,18 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
     const MediaSourceEnum mMediaSource;
     const bool mHasAlpha;
 
-    // The holder of the track's graph track. Declared before mSource so that it
-    // is destroyed after it, as mSource mirrors the graph track.
+    // The holder of the MediaStreamTrack's graph track. Null if it had ended.
+    // Declared before mSource so that it is destroyed after it, as mSource
+    // mirrors the graph track.
     RefPtr<GraphTrackHolder> mHolder;
     // [[source]]. The async sink of the underlying source, which keeps it alive
-    // and follows it for the track while it is transferred to another thread.
+    // and follows it for the MediaStreamTrack while it is on another thread.
     RefPtr<AsyncTrackSourceSink> mSource;
+    // Resolves with the graph track when the receiving MediaStreamTrack may use
+    // it: once the MediaTrackGraph has run what the sending MediaStreamTrack
+    // queued for it, or, if the sender was still waiting for its own mReady,
+    // when that resolves. Null if the sender had ended.
+    RefPtr<GraphTrackPromise> mReady;
   };
 
   NS_DECL_ISUPPORTS_INHERITED
@@ -835,8 +864,8 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   void OnPrincipalHandleChanged();
 
   /**
-   * Called on the main thread when mTrackEnded changes, i.e., when mTrack has
-   * ended in the MediaTrackGraph. Queues a task to end this track.
+   * Called on the owning thread when mTrackEnded changes, i.e., when mTrack
+   * has ended in the MediaTrackGraph. Queues a task to end this track.
    */
   void OnTrackEnded();
 
@@ -897,8 +926,14 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   }
 
  private:
-  // Starts borrowing aTrack as mTrack, mirroring its state.
-  void SetGraphTrack(ProcessedMediaTrack* aTrack);
+  /**
+   * Starts doing things to mTrack that are queued for the MediaTrackGraph:
+   * mirroring its state and applying our enabled state and listeners. Once.
+   * Called when mTrack is ready, i.e., at once or when ConnectedSource::mReady
+   * resolved. aInherited is whether another track used mTrack before, which may
+   * have left it disabled.
+   */
+  void ConnectGraphTrack(bool aInherited);
 
  protected:
   nsTArray<PrincipalChangeObserver<MediaStreamTrack>*>
@@ -909,10 +944,18 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   // The MediaTrack representing this MediaStreamTrack in the MediaTrackGraph.
   // Borrowed from the GraphTrackHolder of our source proxy, which guarantees it
   // is not destroyed until we end and call DisconnectSource() on the proxy.
-  // Given to us by ConnectSource(), if we're live. Null for a track on a
-  // worker, which borrows it from its AsyncTrackSourceProxy.
-  // TODO(Bug 1991619): That does not give it one yet.
+  // Given to us by ConnectSource(), if we're live. Null for a track on a worker
+  // until mReady has resolved, see Init(). Anything that uses mTrack must
+  // handle it being null, and keep the state that ConnectGraphTrack() needs to
+  // hook it up to mTrack.
   RefPtr<ProcessedMediaTrack> mTrack;
+  // Whether we mirror mTrack and apply our state to it, see
+  // ConnectGraphTrack().
+  bool mTrackConnected = false;
+  // The promise that ConnectGraphTrack() waits for, and our request for it,
+  // until it has resolved or we ended.
+  RefPtr<GraphTrackPromise> mPendingReady;
+  MozPromiseRequestHolder<GraphTrackPromise> mReadyRequest;
   RefPtr<SourceProxy> mSource;
   nsCOMPtr<nsIPrincipal> mPrincipal;
   nsCOMPtr<nsIPrincipal> mPendingPrincipal;
@@ -934,6 +977,7 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   // Mirrors mTrack's ended state from the MediaTrackGraph while we're live.
   Mirror<bool> mTrackEnded;
   // Mirrors the PrincipalHandle of mTrack's most recent data while we're live.
+  // Main thread only; tracks on other threads have no principal.
   Mirror<PrincipalHandle> mTrackPrincipalHandle;
 };
 

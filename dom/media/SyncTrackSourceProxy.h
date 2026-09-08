@@ -40,11 +40,14 @@ class SyncTrackSourceProxy final : public MediaStreamTrack::SourceProxy,
 
   /**
    * Creates the proxy of a track for aSource, with the holder of its graph
-   * track, which is null if the track is ended.
+   * track, which is null if the track is ended. aReady is the promise of a
+   * transfer, if any, which our track waits for before using the graph track.
+   * See ConnectSource().
    */
   static already_AddRefed<SyncTrackSourceProxy> Create(
       MediaStreamTrackSource* aSource,
-      already_AddRefed<GraphTrackHolder> aHolder);
+      already_AddRefed<GraphTrackHolder> aHolder,
+      already_AddRefed<GraphTrackPromise> aReady = nullptr);
 
   // MediaStreamTrack::SourceProxy
   MediaStreamTrackSource* GetRealSource() const override { return mSource; }
@@ -60,8 +63,8 @@ class SyncTrackSourceProxy final : public MediaStreamTrack::SourceProxy,
   bool HasAlpha() const override;
   const MediaStreamTrackSourceSettings& Settings() const override;
   const MediaStreamTrackSourceCapabilities& Capabilities() const override;
-  ProcessedMediaTrack* ConnectSource(MediaStreamTrack* aTrack) override;
-  void DisconnectSource() override;
+  ConnectedSource ConnectSource(MediaStreamTrack* aTrack) override;
+  void DisconnectSource(ProcessedMediaTrack* aConnectedTrack) override;
   void TrackEnabledChanged() override;
   RefPtr<MediaStreamTrack::SourceProxy> Clone() override;
   RefPtr<ApplyConstraintsPromise> ApplyConstraints(
@@ -93,12 +96,14 @@ class SyncTrackSourceProxy final : public MediaStreamTrack::SourceProxy,
   // DetachFromSource().
   RefPtr<MediaStreamTrackSource> mSource;
   WeakPtr<MediaStreamTrack> mTrack;
-  // Owns the graph track that our track borrows. Null before ConnectSource()
-  // for a new track, whose holder it creates, and if our track was ended from
-  // the start. Set by Clone() for a clone. Null after DisconnectSource().
-  // A holder that we have always has a graph track, because it is shut down
-  // only by us, which then drops it.
+  // Owns the graph track that our track borrows. Created in ConnectSource()
+  // unless it came with a transferred track or from Clone() for a clone. Null
+  // if our track was ended from the start, and after DisconnectSource(). A
+  // holder that we have always has a graph track, because it is shut down only
+  // by us, which then drops it.
   RefPtr<GraphTrackHolder> mHolder;
+  // The promise of the transfer, given to our track in ConnectSource().
+  RefPtr<GraphTrackPromise> mReady;
   // Whether we are registered with the real source as the sink of our track.
   bool mConnected = false;
 };

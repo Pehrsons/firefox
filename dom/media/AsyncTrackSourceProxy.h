@@ -12,7 +12,7 @@
 
 namespace mozilla::dom {
 
-class StrongWorkerRef;
+class ThreadSafeWorkerRef;
 
 /**
  * The real source's sink, on the source's thread, for a track that reaches its
@@ -165,10 +165,12 @@ class AsyncTrackSourceSink final : public MediaStreamTrackSource::Sink {
  * https://w3c.github.io/mediacapture-main/#transferable-mediastreamtrack
  *
  * The state of the AsyncTrackSourceSink arrives through Mirrors of its
- * Canonicals and is forwarded to our track. Settings and capabilities are
- * mirrored from the real source once the async sink has them. Requests from our
- * track, i.e., its enabled state, are dispatched to the main thread, which
- * hands them to the async sink.
+ * Canonicals and is forwarded to our track. Our track gets the graph track it
+ * borrows from the holder, see ConnectSource(), and mirrors its state from the
+ * MediaTrackGraph itself. Settings and capabilities are mirrored from the real
+ * source once the async sink has them. Requests from our track, i.e., its
+ * enabled state, are dispatched to the main thread, which hands them to the
+ * async sink.
  *
  * We own the async sink and the holder, unless our track was transferred
  * ended, until we detach. When our track stops (by JS) or ends (from the
@@ -177,12 +179,23 @@ class AsyncTrackSourceSink final : public MediaStreamTrackSource::Sink {
  * track is transferred, in which case they stay alive and the async sink stays
  * registered with the original source. See TransferSource().
  *
- * Worker shutdown: on a worker thread this holds a StrongWorkerRef until it
- * has detached from the async sink and the round trips through the producer
- * threads that DisconnectSource() starts are back on the worker, which is when
- * no producer can dispatch updates to our mirrors any more. The WorkerRef
- * callback detaches, after which nothing may touch the worker thread again on this
- * source's behalf.
+ * Worker shutdown: on a worker thread this holds a StrongWorkerRef, through a
+ * ThreadSafeWorkerRef, until it has detached from the async sink and the round
+ * trips through the producer threads that DisconnectSource() starts are back on
+ * the worker, which is when no producer can dispatch updates to our mirrors any
+ * more. The WorkerRef callback ends our track and detaches from a task on the
+ * worker, which the ref keeps running for, after which nothing may touch the
+ * worker thread again on this source's behalf.
+ *
+ * Asynchronous round trips to the main thread or the graph started from this
+ * thread follow one of two patterns:
+ * - Handlers whose result must land, like the round trips that
+ *   DisconnectSource() starts, capture mWorkerRef. The worker's run loop keeps
+ *   going until the handler has run, and the worker will not have been
+ *   destroyed underneath it.
+ * - Handlers that may be dropped once we are detached track their request in a
+ *   MozPromiseRequestHolder and are disconnected in DisconnectSource(), rather
+ *   than relying on the dispatch failing.
  */
 class AsyncTrackSourceProxy final : public MediaStreamTrack::SourceProxy {
  public:
@@ -215,11 +228,13 @@ class AsyncTrackSourceProxy final : public MediaStreamTrack::SourceProxy {
   const MediaStreamTrackSourceCapabilities& Capabilities() const override {
     return mCapabilities.Ref();
   }
-  ProcessedMediaTrack* ConnectSource(MediaStreamTrack* aTrack) override;
+  ConnectedSource ConnectSource(MediaStreamTrack* aTrack) override;
   // Stops interacting with mSink and the worker, and ends mSink and shuts
   // mHolder down unless they were transferred. Also forgets our track.
-  // Idempotent. Owner thread.
-  void DisconnectSource() override;
+  // Idempotent. Owner thread. Must be called after our track has ended, see the
+  // implementation. aConnectedTrack is the graph track that our track had
+  // connected to, if any.
+  void DisconnectSource(ProcessedMediaTrack* aConnectedTrack) override;
   void TrackEnabledChanged() override;
   // Hands the async sink and the holder to the track's transfer, which makes
   // them survive our track ending.
@@ -239,7 +254,8 @@ class AsyncTrackSourceProxy final : public MediaStreamTrack::SourceProxy {
                         bool aHasAlpha, bool aMuted,
                         const MediaStreamTrackSourceSettings& aSettings,
                         const MediaStreamTrackSourceCapabilities& aCapabilities,
-                        const nsAString& aDeviceId, const nsAString& aGroupId);
+                        const nsAString& aDeviceId, const nsAString& aGroupId,
+                        already_AddRefed<GraphTrackPromise> aReady);
 
   using SourceCanonicals = AsyncTrackSourceSink::SourceCanonicals;
 
@@ -259,8 +275,9 @@ class AsyncTrackSourceProxy final : public MediaStreamTrack::SourceProxy {
   void OnSourceCanonicalsChanged();
 
   // Kept until we detach or are destroyed, whichever is first, or until it is
-  // handed to a track transfer. Null if our track was transferred ended. The
-  // holder is destroyed after the async sink, which mirrors its graph track.
+  // handed to a track transfer. Null if our track was transferred ended, and
+  // once our track has ended. The holder is destroyed after the async sink,
+  // which mirrors its graph track.
   RefPtr<GraphTrackHolder> mHolder;
   const RefPtr<AsyncTrackSourceSink> mSink;
   const RefPtr<AbstractThread> mOwningThread;
@@ -276,15 +293,21 @@ class AsyncTrackSourceProxy final : public MediaStreamTrack::SourceProxy {
   // initial values are the snapshots taken at transfer.
   Mirror<bool> mMuted;
   Mirror<bool> mEnded;
+  // The Canonicals of the async sink's source.
   Mirror<SourceCanonicals> mSourceCanonicals;
   // Mirrors of the Canonicals of the async sink's source, connected from when
   // mSourceCanonicals has them until DisconnectSource().
   Mirror<MediaStreamTrackSourceSettings> mSettings;
   Mirror<MediaStreamTrackSourceCapabilities> mCapabilities;
+  // What our track waits for before it uses the graph track, until it is given
+  // to it in ConnectSource(): the promise of the transfer.
+  RefPtr<GraphTrackPromise> mReady;
   bool mSourceReady = false;
   // Set when on a worker thread. Null on the main thread and after
   // DisconnectSource().
-  RefPtr<StrongWorkerRef> mWorkerRef;
+  // Copies are captured by handlers that must run on this thread, see the
+  // class comment.
+  RefPtr<ThreadSafeWorkerRef> mWorkerRef;
   // Set when DisconnectSource() ran, or for a proxy that never gets a track.
   // mTrack is null whenever this is set.
   bool mDetached = false;
