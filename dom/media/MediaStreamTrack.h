@@ -942,10 +942,10 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
  private:
   /**
    * Starts doing things to mTrack that are queued for the MediaTrackGraph:
-   * mirroring its state and applying our enabled state and listeners. Once.
-   * Called when mTrack is ready, i.e., at once or when ConnectedSource::mReady
-   * resolved. aInherited is whether another track used mTrack before, which may
-   * have left it disabled.
+   * mirroring its state and applying our enabled state and listeners, from this
+   * thread. Once. Called when mTrack is ready, i.e., at once or when
+   * ConnectedSource::mReady resolved. aInherited is whether another track used
+   * mTrack before, which may have left it disabled.
    */
   void ConnectGraphTrack(bool aInherited);
 
