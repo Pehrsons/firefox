@@ -428,7 +428,8 @@ class MediaStreamTrackConsumer : public SupportsWeakPtr {
  * DOM wrapper for MediaTrackGraph-MediaTracks.
  *
  * To account for cloning, a MediaStreamTrack wraps two internal (and chained)
- * MediaTracks. Its source owns the first, and its source proxy owns the second:
+ * MediaTracks. Its source owns the first, and its source proxy owns a
+ * GraphTrackHolder that owns the second:
  *   1. The input track
  *      - Controlled by the producer of the data in the track. The producer
  *        decides on lifetime of the MediaTrack and the track inside it.
@@ -790,9 +791,9 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   nsTArray<WeakPtr<MediaStreamTrackConsumer>> mConsumers;
 
   // The MediaTrack representing this MediaStreamTrack in the MediaTrackGraph.
-  // Borrowed from our source proxy, which guarantees it is not destroyed until
-  // we end and call DisconnectSource() on it. Given to us by ConnectSource(),
-  // if we're live.
+  // Borrowed from the GraphTrackHolder of our source proxy, which guarantees it
+  // is not destroyed until we end and call DisconnectSource() on the proxy.
+  // Given to us by ConnectSource(), if we're live.
   RefPtr<ProcessedMediaTrack> mTrack;
   RefPtr<SourceProxy> mSource;
   nsCOMPtr<nsIPrincipal> mPrincipal;

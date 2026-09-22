@@ -5,6 +5,7 @@
 #include "MediaStreamTrack.h"
 
 #include "DOMMediaStream.h"
+#include "GraphTrackHolder.h"
 #include "MediaSegment.h"
 #include "MediaStreamError.h"
 #include "MediaTrackGraph.h"
@@ -491,7 +492,8 @@ void MediaStreamTrack::SetReadyState(MediaStreamTrackState aState) {
 
   if (mReadyState == MediaStreamTrackState::Live &&
       aState == MediaStreamTrackState::Ended) {
-    // Stop borrowing mTrack before DisconnectSource() destroys it.
+    // Stop borrowing mTrack before DisconnectSource() shuts the holder of
+    // mTrack down.
     mWatchManager.Shutdown();
     mTrackEnded.DisconnectIfConnected();
     mTrackPrincipalHandle.DisconnectIfConnected();
