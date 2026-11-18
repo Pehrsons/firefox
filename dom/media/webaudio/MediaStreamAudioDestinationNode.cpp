@@ -26,11 +26,10 @@ class AudioDestinationTrackSource final : public MediaStreamTrackSource {
                               ProcessedMediaTrack* aTrack,
                               nsIPrincipal* aPrincipal)
       : MediaStreamTrackSource(
-            aPrincipal, nsString(),
+            aTrack, aPrincipal, nsString(),
             // We pass 0 here because tracking ids are video only for now.
             TrackingId(TrackingId::Source::AudioDestinationNode, 0)),
-        mTrack(aTrack),
-        mPort(mTrack->AllocateInputPort(aInputTrack)),
+        mPort(aTrack->AllocateInputPort(aInputTrack)),
         mNode(aNode) {}
 
   void Destroy() override {
@@ -54,7 +53,6 @@ class AudioDestinationTrackSource final : public MediaStreamTrackSource {
 
   void Enable() override {}
 
-  const RefPtr<ProcessedMediaTrack> mTrack;
   const RefPtr<MediaInputPort> mPort;
 
  private:
@@ -102,7 +100,7 @@ MediaStreamAudioDestinationNode::MediaStreamAudioDestinationNode(
       aContext->Graph()->CreateForwardedInputTrack(MediaSegment::AUDIO),
       principal);
   RefPtr<AudioStreamTrack> track =
-      AudioStreamTrack::Create(GetOwnerWindow(), source->mTrack, source);
+      AudioStreamTrack::Create(GetOwnerWindow(), source);
   mDOMStream->AddTrackInternal(track);
 }
 

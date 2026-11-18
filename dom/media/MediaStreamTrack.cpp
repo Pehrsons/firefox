@@ -44,9 +44,30 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(MediaStreamTrackSource)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mPrincipal)
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
 
-MediaStreamTrackSource::CloneResult::~CloneResult() = default;
+MediaStreamTrackSource::MediaStreamTrackSource(mozilla::MediaTrack* aTrack,
+                                               nsIPrincipal* aPrincipal,
+                                               const nsString& aLabel,
+                                               TrackingId aTrackingId,
+                                               const nsString& aDeviceId,
+                                               const nsString& aGroupId)
+    : mTrack(aTrack),
+      mPrincipal(aPrincipal),
+      mLabel(aLabel),
+      mTrackingId(std::move(aTrackingId)),
+      mDeviceId(aDeviceId),
+      mGroupId(aGroupId),
+      mSettings(AbstractThread::GetCurrent(), MediaStreamTrackSourceSettings(),
+                "MediaStreamTrackSource::mSettings"),
+      mCapabilities(AbstractThread::GetCurrent(),
+                    MediaStreamTrackSourceCapabilities(),
+                    "MediaStreamTrackSource::mCapabilities"),
+      mStopped(false) {}
 
-auto MediaStreamTrackSource::Clone() -> CloneResult { return {}; }
+MediaStreamTrackSource::~MediaStreamTrackSource() = default;
+
+RefPtr<MediaStreamTrackSource> MediaStreamTrackSource::Clone() {
+  return nullptr;
+}
 
 auto MediaStreamTrackSource::ApplyConstraints(
     const dom::MediaTrackConstraints& aConstraints, CallerType aCallerType)
@@ -131,9 +152,7 @@ MediaStreamTrack::MediaStreamTrack(nsIGlobalObject* aGlobal,
   mID = NS_ConvertASCIItoUTF16(chars);
 }
 
-void MediaStreamTrack::Init(mozilla::MediaTrack* aInputTrack,
-                            MediaStreamTrackSource* aSource) {
-  mInputTrack = aInputTrack;
+void MediaStreamTrack::Init(MediaStreamTrackSource* aSource) {
   mSource = aSource;
   mPrincipal = mSource->GetPrincipal();
   if (Ended()) {
@@ -145,19 +164,20 @@ void MediaStreamTrack::Init(mozilla::MediaTrack* aInputTrack,
   // like AddListener still work. Keeping the number of paths to a minimum
   // also helps prevent bugs elsewhere. We'll be ended through the
   // MediaStreamTrackSource soon enough.
-  auto graph = mInputTrack->IsDestroyed()
+  mozilla::MediaTrack* inputTrack = GetSource().Track();
+  auto graph = inputTrack->IsDestroyed()
                    ? MediaTrackGraph::GetInstanceIfExists(
-                         GetOwnerWindow(), mInputTrack->mSampleRate,
+                         GetOwnerWindow(), inputTrack->mSampleRate,
                          MediaTrackGraph::DEFAULT_OUTPUT_DEVICE)
-                   : mInputTrack->Graph();
+                   : inputTrack->Graph();
   MOZ_DIAGNOSTIC_ASSERT(graph,
                         "A destroyed input track is only expected when "
                         "cloning, but since we're live there must be another "
                         "live track that is keeping the graph alive");
 
   mTrack = graph->CreateForwardedInputTrack(
-      mInputTrack->mType, mozilla::MediaTrack::Flag::EnableCanonicals);
-  mPort = mTrack->AllocateInputPort(mInputTrack);
+      inputTrack->mType, mozilla::MediaTrack::Flag::EnableCanonicals);
+  mPort = mTrack->AllocateInputPort(inputTrack);
   mTrackEnded.Connect(&mTrack->CanonicalEnded());
   mWatchManager.Watch(mTrackEnded, &MediaStreamTrack::OnTrackEnded);
   mTrackPrincipalHandle.Connect(&mTrack->CanonicalPrincipalHandle());

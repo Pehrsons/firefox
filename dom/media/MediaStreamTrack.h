@@ -119,27 +119,16 @@ class MediaStreamTrackSource : public nsISupports {
     virtual ~Sink() = default;
   };
 
-  MediaStreamTrackSource(nsIPrincipal* aPrincipal, const nsString& aLabel,
-                         TrackingId aTrackingId)
-      : MediaStreamTrackSource(aPrincipal, aLabel, std::move(aTrackingId),
-                               nsString(), nsString()) {}
+  MediaStreamTrackSource(mozilla::MediaTrack* aTrack, nsIPrincipal* aPrincipal,
+                         const nsString& aLabel, TrackingId aTrackingId)
+      : MediaStreamTrackSource(aTrack, aPrincipal, aLabel,
+                               std::move(aTrackingId), nsString(), nsString()) {
+  }
 
   // The Canonicals are owned by AbstractThread::GetCurrent(), which must exist.
-  MediaStreamTrackSource(nsIPrincipal* aPrincipal, const nsString& aLabel,
-                         TrackingId aTrackingId, const nsString& aDeviceId,
-                         const nsString& aGroupId)
-      : mPrincipal(aPrincipal),
-        mLabel(aLabel),
-        mTrackingId(std::move(aTrackingId)),
-        mDeviceId(aDeviceId),
-        mGroupId(aGroupId),
-        mSettings(AbstractThread::GetCurrent(),
-                  MediaStreamTrackSourceSettings(),
-                  "MediaStreamTrackSource::mSettings"),
-        mCapabilities(AbstractThread::GetCurrent(),
-                      MediaStreamTrackSourceCapabilities(),
-                      "MediaStreamTrackSource::mCapabilities"),
-        mStopped(false) {}
+  MediaStreamTrackSource(mozilla::MediaTrack* aTrack, nsIPrincipal* aPrincipal,
+                         const nsString& aLabel, TrackingId aTrackingId,
+                         const nsString& aDeviceId, const nsString& aGroupId);
 
   /**
    * Use to clean up any resources that have to be cleaned before the
@@ -148,19 +137,18 @@ class MediaStreamTrackSource : public nsISupports {
    */
   virtual void Destroy() {}
 
-  struct CloneResult {
-    ~CloneResult();
-
-    RefPtr<MediaStreamTrackSource> mSource;
-    RefPtr<mozilla::MediaTrack> mInputTrack;
-  };
-
   /**
    * Clone this MediaStreamTrackSource. Cloned sources allow independent track
    * settings. Not supported by all source types. A source not supporting
    * cloning returns nullptr.
    */
-  virtual CloneResult Clone();
+  virtual RefPtr<MediaStreamTrackSource> Clone();
+
+  /**
+   * The MediaTrack that the producer of this source produces its media into.
+   * The producer decides on its lifetime.
+   */
+  mozilla::MediaTrack* Track() const { return mTrack; }
 
   /**
    * Gets the source's MediaSourceEnum for usage by PeerConnections.
@@ -314,7 +302,7 @@ class MediaStreamTrackSource : public nsISupports {
   }
 
  protected:
-  virtual ~MediaStreamTrackSource() = default;
+  virtual ~MediaStreamTrackSource();
 
   bool IsActive() {
     for (const WeakPtr<Sink>& sink : mSinks) {
@@ -395,6 +383,9 @@ class MediaStreamTrackSource : public nsISupports {
     }
   }
 
+  // The MediaTrack that the producer of this source produces its media into.
+  const RefPtr<mozilla::MediaTrack> mTrack;
+
   // Principal identifying who may access the contents of this source.
   RefPtr<nsIPrincipal> mPrincipal;
 
@@ -447,36 +438,36 @@ class MediaStreamTrackConsumer : public SupportsWeakPtr {
  * DOM wrapper for MediaTrackGraph-MediaTracks.
  *
  * To account for cloning, a MediaStreamTrack wraps two internal (and chained)
- * MediaTracks:
- *   1. mInputTrack
+ * MediaTracks. Its source owns the first:
+ *   1. The input track
  *      - Controlled by the producer of the data in the track. The producer
  *        decides on lifetime of the MediaTrack and the track inside it.
  *      - It can be any type of MediaTrack.
  *      - Contains one track only.
  *   2. mTrack
  *      - A ForwardedInputTrack representing this MediaStreamTrack.
- *      - Its data is piped from mInputTrack through mPort.
+ *      - Its data is piped from the input track through mPort.
  *      - Contains one track only.
  *      - When this MediaStreamTrack is enabled/disabled this is reflected in
  *        the chunks in the track in mTrack.
  *      - When this MediaStreamTrack has ended, mTrack gets destroyed.
- *        Note that mInputTrack is unaffected, such that any clones of mTrack
- *        can live on. When all clones are ended, this is signaled to the
+ *        Note that the input track is unaffected, such that any clones of
+ *        mTrack can live on. When all clones are ended, this is signaled to the
  *        producer via our MediaStreamTrackSource. It is then likely to destroy
- *        mInputTrack.
+ *        the input track.
  *
  * A graphical representation of how tracks are connected when cloned follows:
  *
  * MediaStreamTrack A
- *       mInputTrack     mTrack
+ *       input track     mTrack
  *            t1 ---------> t1
  *               \
  *                -----
  * MediaStreamTrack B  \  (clone of A)
- *       mInputTrack   \ mTrack
+ *       input track    \ mTrack
  *            *          -> t1
  *
- *   (*) is a copy of A's mInputTrack
+ *   (*) is a copy of A's input track
  */
 // clang-format on
 class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
@@ -636,10 +627,10 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
 
   /**
    * Gets aSource as our source, registers with it and, unless we are ended,
-   * gets a graph track forwarding aInputTrack. Called once by the factory after
+   * gets a graph track forwarding its track. Called once by the factory after
    * construction.
    */
-  void Init(mozilla::MediaTrack* aInputTrack, MediaStreamTrackSource* aSource);
+  void Init(MediaStreamTrackSource* aSource);
 
   /**
    * Forces the ready state to a particular value, for instance when we're
@@ -711,21 +702,19 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   void SetPrincipal(nsIPrincipal* aPrincipal);
 
   /**
-   * Creates a new MediaStreamTrack with the same kind, input track, input
-   * track ID and source as this MediaStreamTrack.
+   * Creates a new MediaStreamTrack with the same kind as this
+   * MediaStreamTrack, and a clone of its source, or its source if that cannot
+   * be cloned.
    */
 
   template <typename TrackType>
   already_AddRefed<MediaStreamTrack> CloneInternal() {
-    auto cloneRes = mSource->Clone();
-    MOZ_ASSERT(!!cloneRes.mSource == !!cloneRes.mInputTrack);
-    if (!cloneRes.mSource || !cloneRes.mInputTrack) {
-      cloneRes.mSource = mSource;
-      cloneRes.mInputTrack = mInputTrack;
+    RefPtr<MediaStreamTrackSource> source = mSource->Clone();
+    if (!source) {
+      source = mSource;
     }
     RefPtr<TrackType> newTrack = TrackType::Create(
-        GetRelevantGlobal(), cloneRes.mInputTrack, cloneRes.mSource,
-        ReadyState(), Muted(), mConstraints);
+        GetRelevantGlobal(), source, ReadyState(), Muted(), mConstraints);
     newTrack->SetEnabled(Enabled());
     newTrack->SetMuted(Muted());
     return newTrack.forget();
@@ -736,15 +725,12 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
 
   nsTArray<WeakPtr<MediaStreamTrackConsumer>> mConsumers;
 
-  // The input MediaTrack assigned us by the data producer in Init().
-  // Owned by the producer.
-  RefPtr<mozilla::MediaTrack> mInputTrack;
   // The MediaTrack representing this MediaStreamTrack in the MediaTrackGraph.
   // Set in Init() if we're live. Valid until we end. Owned by us.
   RefPtr<ProcessedMediaTrack> mTrack;
-  // The MediaInputPort connecting mInputTrack to mTrack. Set in Init() if
-  // mInputTrack is non-destroyed and we're live. Valid until we end. Owned
-  // by us.
+  // The MediaInputPort connecting the track of our source to mTrack. Set in
+  // Init() if that track is non-destroyed and we're live. Valid until we end.
+  // Owned by us.
   RefPtr<MediaInputPort> mPort;
   RefPtr<MediaStreamTrackSource> mSource;
   const UniquePtr<TrackSink> mSink;

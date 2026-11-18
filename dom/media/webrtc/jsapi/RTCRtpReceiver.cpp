@@ -153,23 +153,21 @@ RTCRtpReceiver::RTCRtpReceiver(
       MediaTrackGraph::DEFAULT_OUTPUT_DEVICE);
 
   if (isAudio) {
-    auto* source = graph->CreateSourceTrack(MediaSegment::AUDIO);
     mTrackSource = MakeAndAddRef<RemoteTrackSource>(
-        source, this, GetPrincipalFromHandle(principalHandle),
-        u"remote audio"_ns, aTrackingId);
-    mTrack =
-        AudioStreamTrack::Create(aWindow->AsGlobal(), source, mTrackSource);
+        graph->CreateSourceTrack(MediaSegment::AUDIO), this,
+        GetPrincipalFromHandle(principalHandle), u"remote audio"_ns,
+        aTrackingId);
+    mTrack = AudioStreamTrack::Create(aWindow->AsGlobal(), mTrackSource);
     mPipeline = MakeAndAddRef<MediaPipelineReceiveAudio>(
         mPc->GetHandle(), aTransportHandler, aCallThread, mStsThread.get(),
         *aConduit->AsAudioSessionConduit(), mTrackSource->Stream(), aTrackingId,
         principalHandle, aPrivacy);
   } else {
-    auto* source = graph->CreateSourceTrack(MediaSegment::VIDEO);
     mTrackSource = MakeAndAddRef<RemoteTrackSource>(
-        source, this, GetPrincipalFromHandle(principalHandle),
-        u"remote video"_ns, aTrackingId);
-    mTrack =
-        VideoStreamTrack::Create(aWindow->AsGlobal(), source, mTrackSource);
+        graph->CreateSourceTrack(MediaSegment::VIDEO), this,
+        GetPrincipalFromHandle(principalHandle), u"remote video"_ns,
+        aTrackingId);
+    mTrack = VideoStreamTrack::Create(aWindow->AsGlobal(), mTrackSource);
     mPipeline = MakeAndAddRef<MediaPipelineReceiveVideo>(
         mPc->GetHandle(), aTransportHandler, aCallThread, mStsThread.get(),
         *aConduit->AsVideoSessionConduit(), mTrackSource->Stream(), aTrackingId,

@@ -855,11 +855,10 @@ class LocalTrackSource : public MediaStreamTrackSource {
                    MediaTrack* aTrack, RefPtr<const PeerIdentity> aPeerIdentity,
                    TrackingId aTrackingId = TrackingId())
       : MediaStreamTrackSource(
-            aPrincipal, aLabel, std::move(aTrackingId),
+            aTrack, aPrincipal, aLabel, std::move(aTrackingId),
             ExposesDeviceIds(aDevice) ? aDevice->mID : nsString(),
             ExposesDeviceIds(aDevice) ? aDevice->mGroupID : nsString()),
         mSource(aSource),
-        mTrack(aTrack),
         mPeerIdentity(std::move(aPeerIdentity)),
         mListener(aListener.get()) {}
 
@@ -909,18 +908,17 @@ class LocalTrackSource : public MediaStreamTrackSource {
     }
   }
 
-  CloneResult Clone() override {
+  RefPtr<MediaStreamTrackSource> Clone() override {
     if (!mListener) {
-      return {};
+      return nullptr;
     }
     RefPtr listener = mListener->Clone();
     MOZ_ASSERT(listener);
     if (!listener) {
-      return {};
+      return nullptr;
     }
 
-    return {.mSource = listener->GetTrackSource(),
-            .mInputTrack = listener->GetTrackSource()->mTrack};
+    return listener->GetTrackSource();
   }
 
   void Disable() override {
@@ -946,7 +944,6 @@ class LocalTrackSource : public MediaStreamTrackSource {
   }
 
   const MediaSourceEnum mSource;
-  const RefPtr<MediaTrack> mTrack;
   const RefPtr<const PeerIdentity> mPeerIdentity;
 
  protected:
@@ -993,8 +990,6 @@ class AudioCaptureTrackSource : public LocalTrackSource {
     LocalTrackSource::Stop();
     MOZ_ASSERT(mAudioCaptureTrack->IsDestroyed());
   }
-
-  ProcessedMediaTrack* InputTrack() const { return mAudioCaptureTrack.get(); }
 
  protected:
   ~AudioCaptureTrackSource() {
@@ -1836,8 +1831,8 @@ void GetUserMediaStreamTask::PrepareDOMStream() {
           principal, window, u"Window audio capture"_ns,
           mtg->CreateAudioCaptureTrack(), peerIdentity);
       audioTrackSource = audioCaptureSource;
-      RefPtr<MediaStreamTrack> track = dom::AudioStreamTrack::Create(
-          window, audioCaptureSource->InputTrack(), audioCaptureSource);
+      RefPtr<MediaStreamTrack> track =
+          dom::AudioStreamTrack::Create(window, audioCaptureSource);
       domStream->AddTrackInternal(track);
     } else {
       const nsString& audioDeviceName = mAudioDevice->mName;
@@ -1857,8 +1852,8 @@ void GetUserMediaStreamTask::PrepareDOMStream() {
           mAudioDevice->GetMediaSource(), track, peerIdentity);
       MOZ_ASSERT(MediaManager::IsOn(mConstraints.mAudio));
       RefPtr<MediaStreamTrack> domTrack = dom::AudioStreamTrack::Create(
-          window, track, audioTrackSource, dom::MediaStreamTrackState::Live,
-          false, GetInvariant(mConstraints.mAudio));
+          window, audioTrackSource, dom::MediaStreamTrackState::Live, false,
+          GetInvariant(mConstraints.mAudio));
       domStream->AddTrackInternal(domTrack);
     }
   }
@@ -1870,8 +1865,8 @@ void GetUserMediaStreamTask::PrepareDOMStream() {
         mVideoDevice->GetMediaSource(), track, peerIdentity, *mVideoTrackingId);
     MOZ_ASSERT(MediaManager::IsOn(mConstraints.mVideo));
     RefPtr<MediaStreamTrack> domTrack = dom::VideoStreamTrack::Create(
-        window, track, videoTrackSource, dom::MediaStreamTrackState::Live,
-        false, GetInvariant(mConstraints.mVideo));
+        window, videoTrackSource, dom::MediaStreamTrackState::Live, false,
+        GetInvariant(mConstraints.mVideo));
     domStream->AddTrackInternal(domTrack);
     switch (mVideoDevice->GetMediaSource()) {
       case MediaSourceEnum::Browser:
@@ -4490,7 +4485,7 @@ DeviceListener::InitializeAsync() {
              MediaManager::Get()->mMediaThread, __func__,
              [this, self = RefPtr(this), principal = GetPrincipalHandle(),
               device = mDeviceState->mDevice,
-              track = mDeviceState->mTrackSource->mTrack] {
+              track = RefPtr(mDeviceState->mTrackSource->Track())] {
                // Start the device if not muted, or if mOffWhileDisabled is
                // false (the device should remain on even when muted).
                bool startDevice = !mDeviceState->mDeviceMuted ||
@@ -4590,7 +4585,7 @@ already_AddRefed<DeviceListener> DeviceListener::Clone() const {
 
   // See PrepareDOMStream for how a gUM/gDM track is created.
   RefPtr<MediaTrack> track;
-  MediaTrackGraph* mtg = thisTrackSource->mTrack->Graph();
+  MediaTrackGraph* mtg = thisTrackSource->Track()->Graph();
   if (const auto source = thisDevice->GetMediaSource();
       source == dom::MediaSourceEnum::Microphone) {
 #ifdef MOZ_WEBRTC
