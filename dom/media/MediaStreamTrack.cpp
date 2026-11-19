@@ -102,16 +102,11 @@ class MediaStreamTrack::TrackSink : public MediaStreamTrackSource::Sink {
 };
 
 MediaStreamTrack::MediaStreamTrack(nsIGlobalObject* aGlobal,
-                                   mozilla::MediaTrack* aInputTrack,
-                                   MediaStreamTrackSource* aSource,
                                    MediaStreamTrackState aReadyState,
                                    bool aMuted,
                                    const MediaTrackConstraints& aConstraints)
     : DOMEventTargetHelper(aGlobal),
-      mInputTrack(aInputTrack),
-      mSource(aSource),
       mSink(std::make_unique<TrackSink>(this)),
-      mPrincipal(aSource->GetPrincipal()),
       mReadyState(aReadyState),
       mEnabled(true),
       mMuted(aMuted),
@@ -121,33 +116,6 @@ MediaStreamTrack::MediaStreamTrack(nsIGlobalObject* aGlobal,
                   "MediaStreamTrack::mTrackEnded"),
       mTrackPrincipalHandle(AbstractThread::MainThread(), PRINCIPAL_HANDLE_NONE,
                             "MediaStreamTrack::mTrackPrincipalHandle") {
-  if (!Ended()) {
-    GetSource().RegisterSink(mSink.get());
-
-    // Even if the input track is destroyed we need mTrack so that methods
-    // like AddListener still work. Keeping the number of paths to a minimum
-    // also helps prevent bugs elsewhere. We'll be ended through the
-    // MediaStreamTrackSource soon enough.
-    auto graph = mInputTrack->IsDestroyed()
-                     ? MediaTrackGraph::GetInstanceIfExists(
-                           GetOwnerWindow(), mInputTrack->mSampleRate,
-                           MediaTrackGraph::DEFAULT_OUTPUT_DEVICE)
-                     : mInputTrack->Graph();
-    MOZ_DIAGNOSTIC_ASSERT(graph,
-                          "A destroyed input track is only expected when "
-                          "cloning, but since we're live there must be another "
-                          "live track that is keeping the graph alive");
-
-    mTrack = graph->CreateForwardedInputTrack(
-        mInputTrack->mType, mozilla::MediaTrack::Flag::EnableCanonicals);
-    mPort = mTrack->AllocateInputPort(mInputTrack);
-    mTrackEnded.Connect(&mTrack->CanonicalEnded());
-    mWatchManager.Watch(mTrackEnded, &MediaStreamTrack::OnTrackEnded);
-    mTrackPrincipalHandle.Connect(&mTrack->CanonicalPrincipalHandle());
-    mWatchManager.Watch(mTrackPrincipalHandle,
-                        &MediaStreamTrack::OnPrincipalHandleChanged);
-  }
-
   nsresult rv;
   nsCOMPtr<nsIUUIDGenerator> uuidgen =
       do_GetService("@mozilla.org/uuid-generator;1", &rv);
@@ -161,6 +129,40 @@ MediaStreamTrack::MediaStreamTrack(nsIGlobalObject* aGlobal,
   char chars[NSID_LENGTH];
   uuid.ToProvidedString(chars);
   mID = NS_ConvertASCIItoUTF16(chars);
+}
+
+void MediaStreamTrack::Init(mozilla::MediaTrack* aInputTrack,
+                            MediaStreamTrackSource* aSource) {
+  mInputTrack = aInputTrack;
+  mSource = aSource;
+  mPrincipal = mSource->GetPrincipal();
+  if (Ended()) {
+    return;
+  }
+  GetSource().RegisterSink(mSink.get());
+
+  // Even if the input track is destroyed we need mTrack so that methods
+  // like AddListener still work. Keeping the number of paths to a minimum
+  // also helps prevent bugs elsewhere. We'll be ended through the
+  // MediaStreamTrackSource soon enough.
+  auto graph = mInputTrack->IsDestroyed()
+                   ? MediaTrackGraph::GetInstanceIfExists(
+                         GetOwnerWindow(), mInputTrack->mSampleRate,
+                         MediaTrackGraph::DEFAULT_OUTPUT_DEVICE)
+                   : mInputTrack->Graph();
+  MOZ_DIAGNOSTIC_ASSERT(graph,
+                        "A destroyed input track is only expected when "
+                        "cloning, but since we're live there must be another "
+                        "live track that is keeping the graph alive");
+
+  mTrack = graph->CreateForwardedInputTrack(
+      mInputTrack->mType, mozilla::MediaTrack::Flag::EnableCanonicals);
+  mPort = mTrack->AllocateInputPort(mInputTrack);
+  mTrackEnded.Connect(&mTrack->CanonicalEnded());
+  mWatchManager.Watch(mTrackEnded, &MediaStreamTrack::OnTrackEnded);
+  mTrackPrincipalHandle.Connect(&mTrack->CanonicalPrincipalHandle());
+  mWatchManager.Watch(mTrackPrincipalHandle,
+                      &MediaStreamTrack::OnPrincipalHandleChanged);
 }
 
 MediaStreamTrack::~MediaStreamTrack() { Destroy(); }

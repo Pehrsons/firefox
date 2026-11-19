@@ -488,13 +488,6 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   class TrackSink;
 
  public:
-  MediaStreamTrack(
-      nsIGlobalObject* aGlobal, mozilla::MediaTrack* aInputTrack,
-      MediaStreamTrackSource* aSource,
-      MediaStreamTrackState aReadyState = MediaStreamTrackState::Live,
-      bool aMuted = false,
-      const MediaTrackConstraints& aConstraints = MediaTrackConstraints());
-
   NS_DECL_ISUPPORTS_INHERITED
   NS_DECL_CYCLE_COLLECTION_CLASS_INHERITED(MediaStreamTrack,
                                            DOMEventTargetHelper)
@@ -633,7 +626,20 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
       ProcessedMediaTrack* aTrack);
 
  protected:
+  MediaStreamTrack(
+      nsIGlobalObject* aGlobal,
+      MediaStreamTrackState aReadyState = MediaStreamTrackState::Live,
+      bool aMuted = false,
+      const MediaTrackConstraints& aConstraints = MediaTrackConstraints());
+
   virtual ~MediaStreamTrack();
+
+  /**
+   * Gets aSource as our source, registers with it and, unless we are ended,
+   * gets a graph track forwarding aInputTrack. Called once by the factory after
+   * construction.
+   */
+  void Init(mozilla::MediaTrack* aInputTrack, MediaStreamTrackSource* aSource);
 
   /**
    * Forces the ready state to a particular value, for instance when we're
@@ -717,7 +723,7 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
       cloneRes.mSource = mSource;
       cloneRes.mInputTrack = mInputTrack;
     }
-    auto newTrack = MakeRefPtr<TrackType>(
+    RefPtr<TrackType> newTrack = TrackType::Create(
         GetRelevantGlobal(), cloneRes.mInputTrack, cloneRes.mSource,
         ReadyState(), Muted(), mConstraints);
     newTrack->SetEnabled(Enabled());
@@ -730,14 +736,14 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
 
   nsTArray<WeakPtr<MediaStreamTrackConsumer>> mConsumers;
 
-  // The input MediaTrack assigned us by the data producer.
+  // The input MediaTrack assigned us by the data producer in Init().
   // Owned by the producer.
-  const RefPtr<mozilla::MediaTrack> mInputTrack;
+  RefPtr<mozilla::MediaTrack> mInputTrack;
   // The MediaTrack representing this MediaStreamTrack in the MediaTrackGraph.
-  // Set on construction if we're live. Valid until we end. Owned by us.
+  // Set in Init() if we're live. Valid until we end. Owned by us.
   RefPtr<ProcessedMediaTrack> mTrack;
-  // The MediaInputPort connecting mInputTrack to mTrack. Set on construction
-  // if mInputTrack is non-destroyed and we're live. Valid until we end. Owned
+  // The MediaInputPort connecting mInputTrack to mTrack. Set in Init() if
+  // mInputTrack is non-destroyed and we're live. Valid until we end. Owned
   // by us.
   RefPtr<MediaInputPort> mPort;
   RefPtr<MediaStreamTrackSource> mSource;
