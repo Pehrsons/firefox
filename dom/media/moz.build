@@ -333,6 +333,7 @@ UNIFIED_SOURCES += [
     "QueueObject.cpp",
     "ReaderProxy.cpp",
     "SeekJob.cpp",
+    "SyncTrackSourceProxy.cpp",
     "TimeUnits.cpp",
     "Tracing.cpp",
     "VideoFrameContainer.cpp",
@@ -463,6 +464,7 @@ SOURCE_HEADERS += [
     "MediaChannelStatistics.h",
     "MediaTrackGraphImpl.h",
     "Pacer.h",
+    "SyncTrackSourceProxy.h",
     "VideoFrameConverter.h",
     "VideoOutput.h",
 ]

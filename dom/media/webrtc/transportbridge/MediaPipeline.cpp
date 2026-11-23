@@ -1078,7 +1078,7 @@ void MediaPipelineTransmit::UpdateSendState() {
       mSendPort = mSendTrack->AllocateInputPort(mSendPortSource.get());
     }
     if (mIsVideo) {
-      mConverter->SetTrackingId(mDomTrack.Ref()->GetSource().mTrackingId);
+      mConverter->SetTrackingId(mDomTrack.Ref()->GetSource().GetTrackingId());
     }
     mSendTrack->QueueSetAutoend(false);
     if (mIsVideo) {

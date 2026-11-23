@@ -6,6 +6,7 @@
 
 #include "MediaTrackGraph.h"
 #include "MediaTrackListener.h"
+#include "SyncTrackSourceProxy.h"
 #include "VideoOutput.h"
 #include "nsContentUtils.h"
 #include "nsGlobalWindowInner.h"
@@ -15,6 +16,16 @@ namespace mozilla::dom {
 /* static */
 already_AddRefed<VideoStreamTrack> VideoStreamTrack::Create(
     nsIGlobalObject* aGlobal, MediaStreamTrackSource* aSource,
+    MediaStreamTrackState aReadyState, bool aMuted,
+    const MediaTrackConstraints& aConstraints) {
+  RefPtr<MediaStreamTrack::SourceProxy> proxy =
+      SyncTrackSourceProxy::Create(aSource);
+  return Create(aGlobal, proxy, aReadyState, aMuted, aConstraints);
+}
+
+/* static */
+already_AddRefed<VideoStreamTrack> VideoStreamTrack::Create(
+    nsIGlobalObject* aGlobal, MediaStreamTrack::SourceProxy* aSource,
     MediaStreamTrackState aReadyState, bool aMuted,
     const MediaTrackConstraints& aConstraints) {
   RefPtr<VideoStreamTrack> track =

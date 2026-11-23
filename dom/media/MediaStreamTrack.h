@@ -53,8 +53,8 @@ using MediaStreamTrackSourceCapabilities = MediaEngineSourceCapabilities;
  * Common interface through which a MediaStreamTrack can communicate with its
  * producer on the main thread.
  *
- * Kept alive by a strong ref in all MediaStreamTracks (original and clones)
- * sharing this source.
+ * Kept alive by a strong ref in the SyncTrackSourceProxy of each
+ * MediaStreamTrack (original and clones) sharing this source.
  */
 class MediaStreamTrackSource : public nsISupports {
   NS_DECL_CYCLE_COLLECTING_ISUPPORTS
@@ -70,7 +70,7 @@ class MediaStreamTrackSource : public nsISupports {
      * registered alive.
      * Return false to allow the source to stop.
      *
-     * Typically MediaStreamTrack::Sink returns true and other Sinks
+     * Typically SyncTrackSourceProxy returns true and other Sinks
      * (like HTMLMediaElement::StreamCaptureTrackSource) return false.
      */
     virtual bool KeepsSourceAlive() const = 0;
@@ -265,19 +265,9 @@ class MediaStreamTrackSource : public nsISupports {
   }
 
   /**
-   * Called by each MediaStreamTrack clone on initialization.
+   * Called by each MediaStreamTrack::SourceProxy on initialization.
    */
-  void RegisterSink(Sink* aSink) {
-    MOZ_ASSERT(NS_IsMainThread());
-    if (mStopped) {
-      return;
-    }
-    mSinks.RemoveElementsBy([](const WeakPtr<Sink>& aElem) {
-      MOZ_ASSERT(aElem, "Sink was not explicitly removed");
-      return !aElem;
-    });
-    mSinks.AppendElement(aSink);
-  }
+  void RegisterSink(Sink* aSink);
 
   /**
    * Called by each MediaStreamTrack clone on Stop() if supported by the
@@ -438,7 +428,7 @@ class MediaStreamTrackConsumer : public SupportsWeakPtr {
  * DOM wrapper for MediaTrackGraph-MediaTracks.
  *
  * To account for cloning, a MediaStreamTrack wraps two internal (and chained)
- * MediaTracks. Its source owns the first:
+ * MediaTracks. Its source owns the first, and its source proxy owns the second:
  *   1. The input track
  *      - Controlled by the producer of the data in the track. The producer
  *        decides on lifetime of the MediaTrack and the track inside it.
@@ -446,7 +436,7 @@ class MediaStreamTrackConsumer : public SupportsWeakPtr {
  *      - Contains one track only.
  *   2. mTrack
  *      - A ForwardedInputTrack representing this MediaStreamTrack.
- *      - Its data is piped from the input track through mPort.
+ *      - Its data is piped from the input track through a port.
  *      - Contains one track only.
  *      - When this MediaStreamTrack is enabled/disabled this is reflected in
  *        the chunks in the track in mTrack.
@@ -476,9 +466,82 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   friend class mozilla::SourceStreamInfo;
   friend class mozilla::RemoteSourceStreamInfo;
 
-  class TrackSink;
-
  public:
+  /**
+   * What a MediaStreamTrack needs from its source. Each MediaStreamTrack has
+   * its own SourceProxy, which lives on the thread of the track and talks to
+   * the real MediaStreamTrackSource on its behalf. Only the main thread has
+   * real sources.
+   */
+  class SourceProxy : public nsISupports {
+   public:
+    using Sink = MediaStreamTrackSource::Sink;
+    using ApplyConstraintsPromise =
+        MediaStreamTrackSource::ApplyConstraintsPromise;
+
+    /**
+     * The real source behind this proxy. Null if it is not on this thread.
+     */
+    virtual MediaStreamTrackSource* GetRealSource() const = 0;
+    virtual nsIPrincipal* GetPrincipal() const = 0;
+    virtual const nsString& Label() const = 0;
+    virtual const TrackingId& GetTrackingId() const = 0;
+    virtual const nsString& DeviceId() const = 0;
+    virtual const nsString& GroupId() const = 0;
+    virtual MediaSourceEnum GetMediaSource() const = 0;
+    virtual const PeerIdentity* GetPeerIdentity() const = 0;
+    virtual const RTCStatsTimestampMaker* GetTimestampMaker() const = 0;
+    virtual bool HasAlpha() const = 0;
+    virtual const MediaStreamTrackSourceSettings& Settings() const = 0;
+    virtual const MediaStreamTrackSourceCapabilities& Capabilities() const = 0;
+
+    /**
+     * Connect the source to aTrack, the live track this is the proxy of, so
+     * that aTrack is told what the source tells its sinks. Returns the graph
+     * track that aTrack represents: a new one, or for a clone the one that
+     * Clone() made.
+     */
+    virtual ProcessedMediaTrack* ConnectSource(MediaStreamTrack* aTrack) = 0;
+
+    /**
+     * Disconnect the MediaStreamTrack.
+     */
+    virtual void DisconnectSource() = 0;
+
+    /**
+     * Called by the MediaStreamTrack when its enabled state changed.
+     */
+    virtual void TrackEnabledChanged() = 0;
+
+    /**
+     * Clone the proxy, for a clone of the MediaStreamTrack. The clone gets its
+     * real source synchronously: a clone of the real source if it supports
+     * it, otherwise the same real source, shared.
+     */
+    virtual RefPtr<SourceProxy> Clone() = 0;
+
+    virtual RefPtr<ApplyConstraintsPromise> ApplyConstraints(
+        const MediaTrackConstraints& aConstraints, CallerType aCallerType) = 0;
+    virtual nsresult TakePhoto(MediaEnginePhotoCallback* aCallback) const = 0;
+
+   protected:
+    virtual ~SourceProxy() = default;
+
+    static void PrincipalChanged(MediaStreamTrack* aTrack) {
+      aTrack->PrincipalChanged();
+    }
+    static void MutedChanged(MediaStreamTrack* aTrack, bool aNewState) {
+      aTrack->MutedChanged(aNewState);
+    }
+    static void ConstraintsChanged(MediaStreamTrack* aTrack,
+                                   const MediaTrackConstraints& aConstraints) {
+      aTrack->ConstraintsChanged(aConstraints);
+    }
+    static void OverrideEnded(MediaStreamTrack* aTrack) {
+      aTrack->OverrideEnded();
+    }
+  };
+
   NS_DECL_ISUPPORTS_INHERITED
   NS_DECL_CYCLE_COLLECTION_CLASS_INHERITED(MediaStreamTrack,
                                            DOMEventTargetHelper)
@@ -499,7 +562,7 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   virtual void GetKind(nsAString& aKind) = 0;
   void GetId(nsAString& aID) const;
   virtual void GetLabel(nsAString& aLabel, CallerType /* aCallerType */) {
-    GetSource().GetLabel(aLabel);
+    aLabel.Assign(GetSource().Label());
   }
   bool Enabled() const { return mEnabled; }
   void SetEnabled(bool aEnabled);
@@ -547,7 +610,7 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   MediaTrackGraph* Graph() const;
   MediaTrackGraphImpl* GraphImpl() const;
 
-  MediaStreamTrackSource& GetSource() const {
+  SourceProxy& GetSource() const {
     MOZ_RELEASE_ASSERT(mSource,
                        "The track source is only removed on destruction");
     return *mSource;
@@ -626,19 +689,6 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   virtual ~MediaStreamTrack();
 
   /**
-   * Gets aSource as our source, registers with it and, unless we are ended,
-   * gets a graph track forwarding its track. Called once by the factory after
-   * construction.
-   */
-  void Init(MediaStreamTrackSource* aSource);
-
-  /**
-   * Forces the ready state to a particular value, for instance when we're
-   * cloning an already ended track.
-   */
-  virtual void SetReadyState(MediaStreamTrackState aState);
-
-  /**
    * Notified by the MediaTrackGraph, through our owning MediaStream on the
    * main thread.
    *
@@ -646,6 +696,18 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
    * synchronously.
    */
   void OverrideEnded();
+
+  /**
+   * Gets our source proxy, and unless we are ended, our graph track from it.
+   * Called once by the factory after construction.
+   */
+  void Init(SourceProxy* aSource);
+
+  /**
+   * Forces the ready state to a particular value, for instance when we're
+   * cloning an already ended track.
+   */
+  virtual void SetReadyState(MediaStreamTrackState aState);
 
   /**
    * Called on the main thread when mTrackPrincipalHandle changes, i.e., when
@@ -709,10 +771,7 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
 
   template <typename TrackType>
   already_AddRefed<MediaStreamTrack> CloneInternal() {
-    RefPtr<MediaStreamTrackSource> source = mSource->Clone();
-    if (!source) {
-      source = mSource;
-    }
+    RefPtr<SourceProxy> source = mSource->Clone();
     RefPtr<TrackType> newTrack = TrackType::Create(
         GetRelevantGlobal(), source, ReadyState(), Muted(), mConstraints);
     newTrack->SetEnabled(Enabled());
@@ -720,20 +779,22 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
     return newTrack.forget();
   }
 
+ private:
+  // Starts borrowing aTrack as mTrack, mirroring its state.
+  void SetGraphTrack(ProcessedMediaTrack* aTrack);
+
+ protected:
   nsTArray<PrincipalChangeObserver<MediaStreamTrack>*>
       mPrincipalChangeObservers;
 
   nsTArray<WeakPtr<MediaStreamTrackConsumer>> mConsumers;
 
   // The MediaTrack representing this MediaStreamTrack in the MediaTrackGraph.
-  // Set in Init() if we're live. Valid until we end. Owned by us.
+  // Borrowed from our source proxy, which guarantees it is not destroyed until
+  // we end and call DisconnectSource() on it. Given to us by ConnectSource(),
+  // if we're live.
   RefPtr<ProcessedMediaTrack> mTrack;
-  // The MediaInputPort connecting the track of our source to mTrack. Set in
-  // Init() if that track is non-destroyed and we're live. Valid until we end.
-  // Owned by us.
-  RefPtr<MediaInputPort> mPort;
-  RefPtr<MediaStreamTrackSource> mSource;
-  const UniquePtr<TrackSink> mSink;
+  RefPtr<SourceProxy> mSource;
   nsCOMPtr<nsIPrincipal> mPrincipal;
   nsCOMPtr<nsIPrincipal> mPendingPrincipal;
   // Keep tracking MediaTrackListener and DirectMediaTrackListener,

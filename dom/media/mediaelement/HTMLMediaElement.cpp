@@ -4242,7 +4242,7 @@ void HTMLMediaElement::UpdateOutputTrackSources() {
       DebugOnly<size_t> length = ms.mLiveTracks.Length();
       ms.mLiveTracks.RemoveElementsBy(
           [&](const RefPtr<MediaStreamTrack>& aTrack) {
-            if (&aTrack->GetSource() != source) {
+            if (aTrack->GetSource().GetRealSource() != source) {
               return false;
             }
             GetMainThreadSerialEventTarget()->Dispatch(
@@ -4354,8 +4354,8 @@ void HTMLMediaElement::UpdateOutputTrackSources() {
       track = inputTrack->Graph()->CreateForwardedInputTrack(type);
       RefPtr<MediaInputPort> port = inputTrack->ForwardTrackContentsTo(track);
       source = MakeAndAddRef<MediaElementTrackSource>(
-          this, inputTrack, &inputTrack->GetSource(), track, port,
-          OutputTracksMuted());
+          this, inputTrack, inputTrack->GetSource().GetRealSource(), track,
+          port, OutputTracksMuted());
 
       // Track is muted initially, so we don't leak data if it's added while
       // paused and an MTG iteration passes before the mute comes into effect.

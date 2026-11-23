@@ -5,6 +5,7 @@
 #include "AudioStreamTrack.h"
 
 #include "MediaTrackGraph.h"
+#include "SyncTrackSourceProxy.h"
 #include "nsContentUtils.h"
 
 extern mozilla::LazyLogModule gMediaStreamTrackLog;
@@ -12,6 +13,16 @@ extern mozilla::LazyLogModule gMediaStreamTrackLog;
   MOZ_LOG_FMT(gMediaStreamTrackLog, type, MOZ_LOG_EXPAND_ARGS __VA_ARGS__)
 
 namespace mozilla::dom {
+
+/* static */
+already_AddRefed<AudioStreamTrack> AudioStreamTrack::Create(
+    nsIGlobalObject* aGlobal, MediaStreamTrackSource* aSource,
+    MediaStreamTrackState aReadyState, bool aMuted,
+    const MediaTrackConstraints& aConstraints) {
+  RefPtr<MediaStreamTrack::SourceProxy> proxy =
+      SyncTrackSourceProxy::Create(aSource);
+  return Create(aGlobal, proxy, aReadyState, aMuted, aConstraints);
+}
 
 RefPtr<GenericPromise> AudioStreamTrack::AddAudioOutput(
     void* aKey, AudioDeviceInfo* aSink) {

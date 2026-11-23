@@ -10,6 +10,7 @@
 #include "MediaTrackGraph.h"
 #include "MediaTrackGraphImpl.h"
 #include "MediaTrackListener.h"
+#include "SyncTrackSourceProxy.h"
 #include "mozilla/AbstractThread.h"
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/dom/Promise.h"
@@ -69,6 +70,18 @@ RefPtr<MediaStreamTrackSource> MediaStreamTrackSource::Clone() {
   return nullptr;
 }
 
+void MediaStreamTrackSource::RegisterSink(Sink* aSink) {
+  MOZ_ASSERT(NS_IsMainThread());
+  if (mStopped) {
+    return;
+  }
+  mSinks.RemoveElementsBy([](const WeakPtr<Sink>& aElem) {
+    MOZ_ASSERT(aElem, "Sink was not explicitly removed");
+    return !aElem;
+  });
+  mSinks.AppendElement(aSink);
+}
+
 auto MediaStreamTrackSource::ApplyConstraints(
     const dom::MediaTrackConstraints& aConstraints, CallerType aCallerType)
     -> RefPtr<ApplyConstraintsPromise> {
@@ -77,57 +90,11 @@ auto MediaStreamTrackSource::ApplyConstraints(
       __func__);
 }
 
-class MediaStreamTrack::TrackSink : public MediaStreamTrackSource::Sink {
- public:
-  explicit TrackSink(MediaStreamTrack* aTrack) : mTrack(aTrack) {}
-
-  /**
-   * Keep the track source alive. This track and any clones are controlling the
-   * lifetime of the source by being registered as its sinks.
-   */
-  bool KeepsSourceAlive() const override { return true; }
-
-  bool Enabled() const override {
-    if (!mTrack) {
-      return false;
-    }
-    return mTrack->Enabled();
-  }
-
-  void PrincipalChanged() override {
-    if (mTrack) {
-      mTrack->PrincipalChanged();
-    }
-  }
-
-  void MutedChanged(bool aNewState) override {
-    if (mTrack) {
-      mTrack->MutedChanged(aNewState);
-    }
-  }
-
-  void ConstraintsChanged(const MediaTrackConstraints& aConstraints) override {
-    if (mTrack) {
-      mTrack->ConstraintsChanged(aConstraints);
-    }
-  }
-
-  void OverrideEnded() override {
-    if (mTrack) {
-      mTrack->OverrideEnded();
-    }
-  }
-
- private:
-  WeakPtr<MediaStreamTrack> mTrack;
-};
-
 MediaStreamTrack::MediaStreamTrack(nsIGlobalObject* aGlobal,
                                    MediaStreamTrackState aReadyState,
                                    bool aMuted,
                                    const MediaTrackConstraints& aConstraints)
     : DOMEventTargetHelper(aGlobal),
-      mSink(std::make_unique<TrackSink>(this)),
       mReadyState(aReadyState),
       mEnabled(true),
       mMuted(aMuted),
@@ -152,32 +119,19 @@ MediaStreamTrack::MediaStreamTrack(nsIGlobalObject* aGlobal,
   mID = NS_ConvertASCIItoUTF16(chars);
 }
 
-void MediaStreamTrack::Init(MediaStreamTrackSource* aSource) {
+void MediaStreamTrack::Init(SourceProxy* aSource) {
   mSource = aSource;
   mPrincipal = mSource->GetPrincipal();
   if (Ended()) {
     return;
   }
-  GetSource().RegisterSink(mSink.get());
+  SetGraphTrack(mSource->ConnectSource(this));
+}
 
-  // Even if the input track is destroyed we need mTrack so that methods
-  // like AddListener still work. Keeping the number of paths to a minimum
-  // also helps prevent bugs elsewhere. We'll be ended through the
-  // MediaStreamTrackSource soon enough.
-  mozilla::MediaTrack* inputTrack = GetSource().Track();
-  auto graph = inputTrack->IsDestroyed()
-                   ? MediaTrackGraph::GetInstanceIfExists(
-                         GetOwnerWindow(), inputTrack->mSampleRate,
-                         MediaTrackGraph::DEFAULT_OUTPUT_DEVICE)
-                   : inputTrack->Graph();
-  MOZ_DIAGNOSTIC_ASSERT(graph,
-                        "A destroyed input track is only expected when "
-                        "cloning, but since we're live there must be another "
-                        "live track that is keeping the graph alive");
-
-  mTrack = graph->CreateForwardedInputTrack(
-      inputTrack->mType, mozilla::MediaTrack::Flag::EnableCanonicals);
-  mPort = mTrack->AllocateInputPort(inputTrack);
+void MediaStreamTrack::SetGraphTrack(ProcessedMediaTrack* aTrack) {
+  MOZ_ASSERT(aTrack);
+  MOZ_ASSERT(!mTrack);
+  mTrack = aTrack;
   mTrackEnded.Connect(&mTrack->CanonicalEnded());
   mWatchManager.Watch(mTrackEnded, &MediaStreamTrack::OnTrackEnded);
   mTrackPrincipalHandle.Connect(&mTrack->CanonicalPrincipalHandle());
@@ -270,11 +224,11 @@ void MediaStreamTrack::Stop() {
 
 void MediaStreamTrack::GetCapabilities(MediaTrackCapabilities& aResult,
                                        CallerType aCallerType) {
-  const MediaStreamTrackSource& source = GetSource();
+  const SourceProxy& source = GetSource();
   aResult = source.Capabilities().ToMediaTrackCapabilities();
-  if (!source.mDeviceId.IsEmpty()) {
-    aResult.mDeviceId.Construct(source.mDeviceId);
-    aResult.mGroupId.Construct(source.mGroupId);
+  if (!source.DeviceId().IsEmpty()) {
+    aResult.mDeviceId.Construct(source.DeviceId());
+    aResult.mGroupId.Construct(source.GroupId());
   }
 }
 
@@ -284,11 +238,11 @@ void MediaStreamTrack::GetConstraints(dom::MediaTrackConstraints& aResult) {
 
 void MediaStreamTrack::GetSettings(dom::MediaTrackSettings& aResult,
                                    CallerType aCallerType) {
-  const MediaStreamTrackSource& source = GetSource();
+  const SourceProxy& source = GetSource();
   aResult = source.Settings().ToMediaTrackSettings();
-  if (!source.mDeviceId.IsEmpty()) {
-    aResult.mDeviceId.Construct(source.mDeviceId);
-    aResult.mGroupId.Construct(source.mGroupId);
+  if (!source.DeviceId().IsEmpty()) {
+    aResult.mDeviceId.Construct(source.DeviceId());
+    aResult.mGroupId.Construct(source.GroupId());
   }
 
   // Spoof values when privacy.resistFingerprinting is true.
@@ -482,7 +436,7 @@ void MediaStreamTrack::NotifyEnded() {
 }
 
 void MediaStreamTrack::NotifyEnabledChanged() {
-  GetSource().SinkEnabledStateChanged();
+  GetSource().TrackEnabledChanged();
 
   for (const auto& consumer : mConsumers.Clone()) {
     if (consumer) {
@@ -537,20 +491,14 @@ void MediaStreamTrack::SetReadyState(MediaStreamTrackState aState) {
 
   if (mReadyState == MediaStreamTrackState::Live &&
       aState == MediaStreamTrackState::Ended) {
-    if (mSource) {
-      mSource->UnregisterSink(mSink.get());
-    }
+    // Stop borrowing mTrack before DisconnectSource() destroys it.
     mWatchManager.Shutdown();
     mTrackEnded.DisconnectIfConnected();
     mTrackPrincipalHandle.DisconnectIfConnected();
-    if (mPort) {
-      mPort->Destroy();
-    }
-    if (mTrack) {
-      mTrack->Destroy();
-    }
-    mPort = nullptr;
     mTrack = nullptr;
+    if (mSource) {
+      mSource->DisconnectSource();
+    }
   }
 
   mReadyState = aState;

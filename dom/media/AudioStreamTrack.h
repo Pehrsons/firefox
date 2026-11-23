@@ -14,11 +14,19 @@ namespace mozilla::dom {
 
 class AudioStreamTrack : public MediaStreamTrack {
  public:
+  // Helper that wraps aSource in a SyncTrackSourceProxy for a new main-thread
+  // track.
   static already_AddRefed<AudioStreamTrack> Create(
       nsIGlobalObject* aGlobal, MediaStreamTrackSource* aSource,
       MediaStreamTrackState aReadyState = MediaStreamTrackState::Live,
       bool aMuted = false,
-      const MediaTrackConstraints& aConstraints = MediaTrackConstraints()) {
+      const MediaTrackConstraints& aConstraints = MediaTrackConstraints());
+
+  // Creates a track for a ready SourceProxy, for example for a clone.
+  static already_AddRefed<AudioStreamTrack> Create(
+      nsIGlobalObject* aGlobal, MediaStreamTrack::SourceProxy* aSource,
+      MediaStreamTrackState aReadyState, bool aMuted,
+      const MediaTrackConstraints& aConstraints) {
     RefPtr<AudioStreamTrack> track =
         new AudioStreamTrack(aGlobal, aReadyState, aMuted, aConstraints);
     track->Init(aSource);
