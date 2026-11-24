@@ -1298,7 +1298,7 @@ class HTMLMediaElement::MediaElementTrackSource
                                            MediaStreamTrackSource)
 
   /* MediaDecoder track source */
-  MediaElementTrackSource(HTMLMediaElement* aOwner, ProcessedMediaTrack* aTrack,
+  MediaElementTrackSource(HTMLMediaElement* aOwner, mozilla::MediaTrack* aTrack,
                           nsIPrincipal* aPrincipal, OutputMuteState aMuteState,
                           bool aHasAlpha)
       : MediaStreamTrackSource(
@@ -1318,7 +1318,7 @@ class HTMLMediaElement::MediaElementTrackSource
   MediaElementTrackSource(HTMLMediaElement* aOwner,
                           MediaStreamTrack* aCapturedTrack,
                           MediaStreamTrackSource* aCapturedTrackSource,
-                          ProcessedMediaTrack* aTrack, MediaInputPort* aPort,
+                          mozilla::MediaTrack* aTrack, MediaInputPort* aPort,
                           OutputMuteState aMuteState)
       : MediaStreamTrackSource(
             aCapturedTrackSource->GetPrincipal(), nsString(),
@@ -1464,7 +1464,7 @@ class HTMLMediaElement::MediaElementTrackSource
         .mHeight = Some(AssertedCast<int32_t>(elem->VideoHeight()))};
   }
 
-  ProcessedMediaTrack* Track() const { return mTrack; }
+  mozilla::MediaTrack* Track() const { return mTrack; }
 
  private:
   virtual ~MediaElementTrackSource() { Destroy(); };
@@ -1472,7 +1472,7 @@ class HTMLMediaElement::MediaElementTrackSource
   WeakPtr<HTMLMediaElement> mOwner;
   RefPtr<MediaStreamTrack> mCapturedTrack;
   RefPtr<MediaStreamTrackSource> mCapturedTrackSource;
-  const RefPtr<ProcessedMediaTrack> mTrack;
+  const RefPtr<mozilla::MediaTrack> mTrack;
   RefPtr<MediaInputPort> mPort;
   // The mute state as intended by the media element.
   OutputMuteState mIntendedElementMuteState;

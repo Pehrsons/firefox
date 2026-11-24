@@ -167,8 +167,7 @@ void MediaDecoder::AddOutputTrack(RefPtr<ProcessedMediaTrack> aTrack) {
   mOutputTracks = tracks;
 }
 
-void MediaDecoder::RemoveOutputTrack(
-    const RefPtr<ProcessedMediaTrack>& aTrack) {
+void MediaDecoder::RemoveOutputTrack(MediaTrack* aTrack) {
   MOZ_ASSERT(NS_IsMainThread());
   MOZ_ASSERT(mDecoderStateMachine, "Must be called after Load().");
   CopyableTArray<RefPtr<ProcessedMediaTrack>> tracks = mOutputTracks;

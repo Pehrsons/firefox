@@ -36,6 +36,7 @@ namespace mozilla {
 
 class AbstractThread;
 class DOMMediaStream;
+class MediaTrack;
 class ProcessedMediaTrack;
 class FrameStatistics;
 class VideoFrameContainer;
@@ -248,7 +249,7 @@ class MediaDecoder : public DecoderDoctorLifeLogger<MediaDecoder> {
   // type that metadata says we are not decoding, is an error.
   void AddOutputTrack(RefPtr<ProcessedMediaTrack> aTrack);
   // Remove an output track added with AddOutputTrack.
-  void RemoveOutputTrack(const RefPtr<ProcessedMediaTrack>& aTrack);
+  void RemoveOutputTrack(MediaTrack* aTrack);
   // Update the principal for any output tracks.
   void SetOutputTracksPrincipal(const RefPtr<nsIPrincipal>& aPrincipal);
 
