@@ -276,6 +276,10 @@ void AsyncTrackSourceProxy::DisconnectSource(
   // mTrack no longer keeps the original source alive. Whether it stops is up
   // to its remaining sinks, once the async sink has unregistered from it.
   mWatchManager.Shutdown();
+  for (PendingApplyConstraints& p : std::exchange(
+           mPendingApplyConstraints, nsTArray<PendingApplyConstraints>())) {
+    p.mHolder.Resolve(false, __func__);
+  }
   mMuted.DisconnectIfConnected();
   mEnded.DisconnectIfConnected();
   mSourceCanonicals.DisconnectIfConnected();
@@ -346,12 +350,60 @@ RefPtr<MediaStreamTrack::SourceProxy> AsyncTrackSourceProxy::Clone() {
 RefPtr<MediaStreamTrack::SourceProxy::ApplyConstraintsPromise>
 AsyncTrackSourceProxy::ApplyConstraints(
     const MediaTrackConstraints& aConstraints, CallerType aCallerType) {
-  // TODO(Bug 1991619): Proxy to the original source through mHolder and
-  // resolve on this thread. Note that MediaStreamTrack::ApplyConstraints
-  // rejects before getting here when there is no window.
-  return ApplyConstraintsPromise::CreateAndReject(
-      MakeRefPtr<MediaMgrError>(MediaMgrError::Name::OverconstrainedError, ""),
-      __func__);
+  NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
+  if (mDetached) {
+    MOZ_ASSERT(!mTrack);
+    // Our track has ended. There is no observable outcome, so pretend we
+    // succeeded, like LocalTrackSource does.
+    return ApplyConstraintsPromise::CreateAndResolve(false, __func__);
+  }
+  if (mSourceReady) {
+    return ProxyApplyConstraints(aConstraints, aCallerType);
+  }
+  // The settings mirror must connect to the source's Canonical before the
+  // request reaches the main thread, so that the settings it results in are
+  // mirrored here ahead of the resolution. Queue until then.
+  PendingApplyConstraints& pending = *mPendingApplyConstraints.EmplaceBack(
+      MediaTrackConstraints(aConstraints), aCallerType);
+  return pending.mHolder.Ensure(__func__);
+}
+
+RefPtr<MediaStreamTrack::SourceProxy::ApplyConstraintsPromise>
+AsyncTrackSourceProxy::ProxyApplyConstraints(
+    const MediaTrackConstraints& aConstraints, CallerType aCallerType) {
+  NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
+  MOZ_ASSERT(!mDetached);
+  MOZ_ASSERT(mSourceReady);
+  return InvokeAsync(
+             AbstractThread::MainThread(), __func__,
+             [sink = mSink, constraints = MediaTrackConstraints(aConstraints),
+              aCallerType]() -> RefPtr<ApplyConstraintsPromise> {
+               MediaStreamTrackSource& source = sink->Source();
+               // The source notifies its sinks of the new constraints and
+               // settings from a Then() on the main thread's AbstractThread
+               // when this resolves, which updates the settings Canonical.
+               // Reacting from a later Then() on that same AbstractThread
+               // makes tail dispatch order the mirror update ahead of our
+               // resolution on the caller's thread, so getSettings() is up to
+               // date.
+               return source.ApplyConstraints(constraints, aCallerType)
+                   ->Then(
+                       AbstractThread::MainThread(), __func__,
+                       [](const ApplyConstraintsPromise::ResolveOrRejectValue&
+                              aValue) {
+                         return ApplyConstraintsPromise::
+                             CreateAndResolveOrReject(aValue, __func__);
+                       });
+             })
+      // Resolve on this thread's AbstractThread, so that tail dispatch orders
+      // the mirror updates ahead of the resolution, while holding the worker
+      // alive so the result is guaranteed to land here.
+      ->Then(mOwningThread, __func__,
+             [workerRef = mWorkerRef](
+                 const ApplyConstraintsPromise::ResolveOrRejectValue& aValue) {
+               return ApplyConstraintsPromise::CreateAndResolveOrReject(
+                   aValue, __func__);
+             });
 }
 
 void AsyncTrackSourceProxy::OnMutedChanged() {
@@ -383,6 +435,14 @@ void AsyncTrackSourceProxy::OnSourceCanonicalsChanged() {
       ("AsyncTrackSourceProxy {} source ready", fmt::ptr(this)));
   mSettings.Connect(state.mSettings);
   mCapabilities.Connect(state.mCapabilities);
+  // ProxyApplyConstraints() ends with a Then() on mOwningThread, so ChainTo
+  // settles the page's promise on this thread, and tail dispatch still orders
+  // the settings mirror update ahead of it.
+  for (PendingApplyConstraints& p : std::exchange(
+           mPendingApplyConstraints, nsTArray<PendingApplyConstraints>())) {
+    ProxyApplyConstraints(p.mConstraints, p.mCallerType)
+        ->ChainTo(p.mHolder.Steal(), __func__);
+  }
 }
 
 }  // namespace mozilla::dom

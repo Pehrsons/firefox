@@ -514,14 +514,6 @@ already_AddRefed<Promise> MediaStreamTrack::ApplyConstraints(
     return nullptr;
   }
 
-  if (!GetOwnerWindow()) {
-    // TODO(Bug 1991619): Proxy applyConstraints() to the main thread for
-    // tracks transferred to a worker. MediaStreamError also needs a window.
-    promise->MaybeRejectWithNotSupportedError(
-        "applyConstraints() is not supported in workers yet");
-    return promise.forget();
-  }
-
   // Forward constraints to the source.
   //
   // After GetSource().ApplyConstraints succeeds (after it's been to
@@ -539,20 +531,31 @@ already_AddRefed<Promise> MediaStreamTrack::ApplyConstraints(
       ->Then(
           mOwningThread, __func__,
           [this, self, promise, aConstraints](bool aDummy) {
-            nsGlobalWindowInner* window = GetOwnerWindow();
-            if (!window || !window->IsCurrentInnerWindow()) {
+            mConstraints = aConstraints;
+            if (!IsGlobalCurrent()) {
               return;  // Leave Promise pending after navigation by design.
             }
             promise->MaybeResolve(false);
           },
           [this, self, promise](const RefPtr<MediaMgrError>& aError) {
-            nsGlobalWindowInner* window = GetOwnerWindow();
-            if (!window || !window->IsCurrentInnerWindow()) {
+            if (!IsGlobalCurrent()) {
               return;  // Leave Promise pending after navigation by design.
             }
-            promise->MaybeReject(MakeRefPtr<MediaStreamError>(window, *aError));
+            promise->MaybeReject(
+                MakeRefPtr<MediaStreamError>(GetRelevantGlobal(), *aError));
           });
   return promise.forget();
+}
+
+bool MediaStreamTrack::IsGlobalCurrent() const {
+  nsIGlobalObject* global = GetRelevantGlobal();
+  if (!global) {
+    return false;
+  }
+  if (nsGlobalWindowInner* window = GetOwnerWindow()) {
+    return window->IsCurrentInnerWindow();
+  }
+  return !global->IsDying();
 }
 
 ProcessedMediaTrack* MediaStreamTrack::GetTrack() const {

@@ -732,6 +732,12 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
   bool Ended() const { return mReadyState == MediaStreamTrackState::Ended; }
 
   /**
+   * True if our global is still the current one, i.e., a window that is the
+   * current inner window or a worker global that is not dying.
+   */
+  bool IsGlobalCurrent() const;
+
+  /**
    * Get this track's principal. A track on a worker has no principal, so this
    * returns null there. On workers, read principals from the PrincipalHandle
    * of each frame in the MediaTrackGraph.
