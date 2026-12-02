@@ -15,12 +15,15 @@ extern mozilla::LazyLogModule gMediaStreamTrackLog;
 
 namespace mozilla::dom {
 
+// aPort is null for a graph track without input.
 static void DestroyGraphObjects(ProcessedMediaTrack* aTrack,
                                 MediaInputPort* aPort) {
   MOZ_ASSERT(NS_IsMainThread());
   LOG(LogLevel::Info,
       ("GraphTrackHolder destroying graph track {}", fmt::ptr(aTrack)));
-  aPort->Destroy();
+  if (aPort) {
+    aPort->Destroy();
+  }
   aTrack->Destroy();
 }
 
@@ -40,12 +43,36 @@ already_AddRefed<GraphTrackHolder> GraphTrackHolder::Create(
   return do_AddRef(new GraphTrackHolder(track.forget(), port.forget()));
 }
 
+/* static */
+already_AddRefed<GraphTrackHolder> GraphTrackHolder::CreatePending() {
+  return do_AddRef(new GraphTrackHolder(nullptr, nullptr));
+}
+
 GraphTrackHolder::GraphTrackHolder(already_AddRefed<ProcessedMediaTrack> aTrack,
                                    already_AddRefed<MediaInputPort> aPort)
     : mTrack(aTrack),
       mPort(aPort),
-      mAvailable(GraphTrackPromise::CreateAndResolve(mTrack, __func__)) {
-  MOZ_ASSERT(mTrack && mPort);
+      mAvailable(mAvailableHolder.Ensure(__func__)) {
+  if (mTrack) {
+    mAvailableHolder.Resolve(mTrack, __func__);
+  }
+  LOG(LogLevel::Info, ("GraphTrackHolder {} created with graph track {}",
+                       fmt::ptr(this), fmt::ptr(mTrack.get())));
+}
+
+void GraphTrackHolder::InitializePending(MediaSegment::Type aType,
+                                         MediaTrackGraph* aGraph,
+                                         mozilla::MediaTrack* aInputTrack) {
+  MOZ_ASSERT(NS_IsMainThread());
+  MOZ_ASSERT(!mTrack);
+  MOZ_ASSERT(!mAvailableHolder.IsEmpty(),
+             "InitializePending() is not called after Shutdown()");
+  mTrack = aGraph->CreateForwardedInputTrack(
+      aType, mozilla::MediaTrack::Flag::EnableCanonicals);
+  if (aInputTrack) {
+    mPort = mTrack->AllocateInputPort(aInputTrack);
+  }
+  mAvailableHolder.Resolve(mTrack, __func__);
   LOG(LogLevel::Info, ("GraphTrackHolder {} created with graph track {}",
                        fmt::ptr(this), fmt::ptr(mTrack.get())));
 }
@@ -90,6 +117,7 @@ void GraphTrackHolder::OnFenceSettled() {
 
 void GraphTrackHolder::Shutdown() {
   MOZ_ASSERT(NS_IsMainThread());
+  mAvailableHolder.RejectIfExists(NS_ERROR_ABORT, __func__);
   if (!mTrack) {
     return;
   }

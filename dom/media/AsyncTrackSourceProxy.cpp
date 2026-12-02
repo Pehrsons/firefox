@@ -37,6 +37,28 @@ already_AddRefed<AsyncTrackSourceSink> AsyncTrackSourceSink::Create(
   return sink.forget();
 }
 
+/* static */
+already_AddRefed<AsyncTrackSourceSink> AsyncTrackSourceSink::CreateClone(
+    AsyncTrackSourceSink* aOriginal, GraphTrackHolder* aOriginalHolder,
+    GraphTrackHolder* aHolder, bool aEnabled, bool aMuted) {
+  MOZ_ASSERT(aOriginal);
+  MOZ_ASSERT(!aOriginalHolder == !aHolder);
+  RefPtr<AsyncTrackSourceSink> sink =
+      new AsyncTrackSourceSink(nullptr, aEnabled, aMuted, /* aEnded = */ false);
+  LOG(LogLevel::Debug,
+      ("AsyncTrackSourceSink {} created as pending clone of {}",
+       fmt::ptr(sink.get()), fmt::ptr(aOriginal)));
+  // The dispatch fails only during shutdown, when a sink that stays
+  // pending is harmless as nothing needs its graph track any more.
+  (void)NS_DispatchToMainThread(NS_NewRunnableFunction(
+      "AsyncTrackSourceSink::InitializeClone",
+      [sink, original = RefPtr(aOriginal),
+       originalHolder = RefPtr(aOriginalHolder), holder = RefPtr(aHolder)] {
+        sink->InitializeClone(original, originalHolder, holder);
+      }));
+  return sink.forget();
+}
+
 AsyncTrackSourceSink::AsyncTrackSourceSink(MediaStreamTrackSource* aSource,
                                            bool aEnabled, bool aMuted,
                                            bool aEnded)
@@ -68,6 +90,55 @@ void AsyncTrackSourceSink::Connect(const GraphTrackHolder& aHolder) {
       SourceCanonicals{.mSettings = &mSource->CanonicalSettings(),
                        .mCapabilities = &mSource->CanonicalCapabilities()};
   mSource->SinkEnabledStateChanged();
+}
+
+void AsyncTrackSourceSink::InitializeClone(AsyncTrackSourceSink* aOriginal,
+                                           GraphTrackHolder* aOriginalHolder,
+                                           GraphTrackHolder* aHolder) {
+  MOZ_ASSERT(NS_IsMainThread());
+  MOZ_ASSERT(!mSource);
+  MOZ_ASSERT(aOriginal->mSource, "A sink keeps its source once initialized");
+  ProcessedMediaTrack* originalTrack =
+      aOriginalHolder ? aOriginalHolder->GraphTrack() : nullptr;
+  if (!originalTrack) {
+    // The original has no graph track, because it was created or transferred
+    // ended or its holder has shut down, so the clone starts out ended.
+    LOG(LogLevel::Info,
+        ("AsyncTrackSourceSink {} cannot clone {}: it has no graph track",
+         fmt::ptr(this), fmt::ptr(aOriginal)));
+    End();
+    mSource = aOriginal->mSource;
+    return;
+  }
+  MOZ_ASSERT(!originalTrack->IsDestroyed());
+  if (aOriginal->mEnded.Ref() || aOriginal->mSource->Track()->IsDestroyed()) {
+    // The original's producer has stopped, so the clone ends, without
+    // registering as a sink since the source will not notify one registering
+    // now. Its holder still gets a graph track, without input, because the
+    // clone on the worker is live until it learns that it has ended, and may be
+    // transferred while live. A live track's holder must have a graph track,
+    // see SyncTrackSourceProxy and the Available() waiters.
+    LOG(LogLevel::Info,
+        ("AsyncTrackSourceSink {} cloning {}: it is ended, so we end too",
+         fmt::ptr(this), fmt::ptr(aOriginal)));
+    aHolder->InitializePending(originalTrack->mType, originalTrack->Graph(),
+                               nullptr);
+    End();
+    mSource = aOriginal->mSource;
+    return;
+  }
+
+  LOG(LogLevel::Debug, ("AsyncTrackSourceSink {} cloning sink {}",
+                        fmt::ptr(this), fmt::ptr(aOriginal)));
+  RefPtr<MediaStreamTrackSource> source = aOriginal->mSource->Clone();
+  if (!source) {
+    // The source does not support independent clones. Share it.
+    source = aOriginal->mSource;
+  }
+  aHolder->InitializePending(source->Track()->mType, originalTrack->Graph(),
+                             source->Track());
+  mSource = std::move(source);
+  Connect(*aHolder);
 }
 
 AsyncTrackSourceSink::~AsyncTrackSourceSink() {
@@ -246,6 +317,34 @@ AsyncTrackSourceProxy::TransferSource(bool aMuted) {
   return {mSink, std::move(mHolder)};
 }
 
+RefPtr<MediaStreamTrack::SourceProxy> AsyncTrackSourceProxy::Clone() {
+  NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
+  // The cloned track starts out enabled and sets its own state through the
+  // clone once created, see MediaStreamTrack::CloneInternal.
+  // Without a holder our track has ended, and so will the clone.
+  RefPtr<GraphTrackHolder> holder =
+      mHolder ? GraphTrackHolder::CreatePending() : nullptr;
+  RefPtr<AsyncTrackSourceSink> sink = AsyncTrackSourceSink::CreateClone(
+      mSink, mHolder, holder, /* aEnabled = */ true, mMuted);
+  RefPtr<GraphTrackPromise> ready = holder ? holder->Available() : nullptr;
+  RefPtr<AsyncTrackSourceProxy> clone = new AsyncTrackSourceProxy(
+      sink.forget(), holder.forget(), mLabel, mMediaSource, mHasAlpha, mMuted,
+      Settings(), Capabilities(), mDeviceId, mGroupId, ready.forget());
+  if (mDetached) {
+    MOZ_ASSERT(!mTrack);
+    // Our track has ended, and so will the clone.
+    clone->mDetached = true;
+    return clone;
+  }
+  if (!clone->Init(/* aEnabled = */ true)) {
+    // The worker is shutting down, and the clone is detached.
+    return clone;
+  }
+  LOG(LogLevel::Info, ("AsyncTrackSourceProxy {} cloned into {}",
+                       fmt::ptr(this), fmt::ptr(clone.get())));
+  return clone;
+}
+
 MediaStreamTrack::SourceProxy::ConnectedSource
 AsyncTrackSourceProxy::ConnectSource(MediaStreamTrack* aTrack) {
   NS_ASSERT_OWNINGTHREAD(AsyncTrackSourceProxy);
@@ -341,10 +440,6 @@ void AsyncTrackSourceProxy::TrackEnabledChanged() {
     return;
   }
   SetEnabled(mTrack->Enabled());
-}
-
-RefPtr<MediaStreamTrack::SourceProxy> AsyncTrackSourceProxy::Clone() {
-  MOZ_CRASH("TODO(Bug 1991619): clone() of a track transferred to a worker");
 }
 
 RefPtr<MediaStreamTrack::SourceProxy::ApplyConstraintsPromise>

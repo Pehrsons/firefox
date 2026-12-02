@@ -94,6 +94,10 @@ const TRACK_WORKER_SCRIPT = `
     self.track.enabled = false;
     return transfer(self.track, [self.track]);
   };
+  handlers.cloneAndTransferOut = () => {
+    const clone = self.track.clone();
+    return transfer(clone, [clone]);
+  };
   handlers.setPort = ({port}) => { self.port = port; };
   handlers.transferToPort = () => {
     self.port.postMessage(self.track, [self.track]);

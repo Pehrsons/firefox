@@ -37,7 +37,10 @@ class ThreadSafeWorkerRef;
  * hands it on when the track is transferred again. When the track is
  * transferred to the main thread, the TransferredData holds it until the new
  * track has connected to the real source, when
- * MediaStreamTrack::FromTransferred() ends it, see End().
+ * MediaStreamTrack::FromTransferred() ends it, see End(). A clone of a
+ * transferred track on a worker gets a sink that is pending until it is
+ * initialized on the main thread as a clone of the original's, see
+ * CreateClone().
  *
  * It is refcounted thread-safely, may be AddRefed and Released on
  * any thread and is destroyed on the main thread when the last reference is
@@ -76,6 +79,21 @@ class AsyncTrackSourceSink final : public MediaStreamTrackSource::Sink {
   static already_AddRefed<AsyncTrackSourceSink> Create(
       MediaStreamTrackSource* aSource, GraphTrackHolder* aHolder, bool aEnabled,
       bool aMuted);
+
+  /**
+   * Creates a pending sink for the clone of a track on another thread whose
+   * sink and holder are aOriginal and aOriginalHolder, with aHolder, the
+   * clone's pending holder. Any thread. aEnabled and aMuted are the clone's
+   * states, which CanonicalMuted() reports until the sink is initialized on the
+   * main thread, by cloning aOriginal's source where it supports that,
+   * registering with it, and giving aHolder its graph track. A clone of an
+   * ended original ends at once, without registering, and gets a graph track
+   * without input in the original's graph, unless the original has no holder,
+   * in which case aHolder is null too and the clone is ended.
+   */
+  static already_AddRefed<AsyncTrackSourceSink> CreateClone(
+      AsyncTrackSourceSink* aOriginal, GraphTrackHolder* aOriginalHolder,
+      GraphTrackHolder* aHolder, bool aEnabled, bool aMuted);
 
   /**
    * Ends the sink if live, which unregisters it as sink and stops
@@ -127,6 +145,8 @@ class AsyncTrackSourceSink final : public MediaStreamTrackSource::Sink {
   void OverrideEnded() override;
 
  private:
+  // aSource is null for a pending sink. A sink is created ended
+  // if there is no graph track to connect to.
   AsyncTrackSourceSink(MediaStreamTrackSource* aSource, bool aEnabled,
                        bool aMuted, bool aEnded);
 
@@ -137,6 +157,12 @@ class AsyncTrackSourceSink final : public MediaStreamTrackSource::Sink {
    * ends when the graph track of aHolder, the track's holder, ends.
    */
   void Connect(const GraphTrackHolder& aHolder);
+
+  // Initializes a pending sink and aHolder as a clone of aOriginal and
+  // aOriginalHolder. Main thread.
+  void InitializeClone(AsyncTrackSourceSink* aOriginal,
+                       GraphTrackHolder* aOriginalHolder,
+                       GraphTrackHolder* aHolder);
 
   // Called on the main thread when mTrackEnded changes.
   void OnTrackEnded();
@@ -156,12 +182,13 @@ class AsyncTrackSourceSink final : public MediaStreamTrackSource::Sink {
 
 /**
  * The MediaStreamTrack::SourceProxy of MediaStreamTracks that were transferred
- * to a thread other than the main thread, i.e., to a dedicated worker. It is
- * the asynchronous counterpart of SyncTrackSourceProxy, with the same ownership
- * and responsibilities, but reaches the real source asynchronously, through the
- * thread that owns it. It lives on the receiving thread and proxies to the
- * main-thread AsyncTrackSourceSink and GraphTrackHolder that came with the
- * track, so that the original global stays in control of the source per
+ * to a thread other than the main thread, i.e., to a dedicated worker, and of
+ * their clones. It is the asynchronous counterpart of SyncTrackSourceProxy,
+ * with the same ownership and responsibilities, but reaches the real source
+ * asynchronously, through the thread that owns it. It lives on the receiving
+ * thread and proxies to the main-thread AsyncTrackSourceSink and
+ * GraphTrackHolder that came with the track, so that the original global stays
+ * in control of the source per
  * https://w3c.github.io/mediacapture-main/#transferable-mediastreamtrack
  *
  * The state of the AsyncTrackSourceSink arrives through Mirrors of its
@@ -169,8 +196,11 @@ class AsyncTrackSourceSink final : public MediaStreamTrackSource::Sink {
  * borrows from the holder, see ConnectSource(), and mirrors its state from the
  * MediaTrackGraph itself. Settings and capabilities are mirrored from the real
  * source once the async sink has them. Requests from our track, i.e., its
- * enabled state and constraints, are dispatched to the main thread, which
- * hands them to the async sink.
+ * enabled state and constraints, are dispatched to the main thread, which hands
+ * them to the async sink.
+ *
+ * Cloning creates a new AsyncTrackSourceProxy with a pending async sink and
+ * holder, which are initialized on the main thread as a clone of ours.
  *
  * We own the async sink and the holder, unless our track was transferred
  * ended, until we detach. When our track stops (by JS) or ends (from the
@@ -190,9 +220,8 @@ class AsyncTrackSourceSink final : public MediaStreamTrackSource::Sink {
  * Asynchronous round trips to the main thread or the graph started from this
  * thread follow one of two patterns:
  * - Handlers whose result must land, like the outcome of applyConstraints(),
- *   capture mWorkerRef. The worker's run loop keeps
- *   going until the handler has run, and the worker will not have been
- *   destroyed underneath it.
+ *   capture mWorkerRef. The worker's run loop keeps going until the handler has
+ *   run, and the worker will not have been destroyed underneath it.
  * - Handlers that may be dropped once we are detached track their request in a
  *   MozPromiseRequestHolder and are disconnected in DisconnectSource(), rather
  *   than relying on the dispatch failing.
@@ -312,7 +341,8 @@ class AsyncTrackSourceProxy final : public MediaStreamTrack::SourceProxy {
   };
   nsTArray<PendingApplyConstraints> mPendingApplyConstraints;
   // What our track waits for before it uses the graph track, until it is given
-  // to it in ConnectSource(): the promise of the transfer.
+  // to it in ConnectSource(): the promise of the transfer, or the holder's
+  // Available() for a clone.
   RefPtr<GraphTrackPromise> mReady;
   bool mSourceReady = false;
   // Set when on a worker thread. Null on the main thread and after

@@ -5,6 +5,7 @@
 #ifndef DOM_MEDIA_GRAPHTRACKHOLDER_H_
 #define DOM_MEDIA_GRAPHTRACKHOLDER_H_
 
+#include "MediaSegment.h"
 #include "mozilla/MozPromise.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/dom/MediaStreamTrack.h"
@@ -28,7 +29,8 @@ namespace dom {
  * with the track when it is transferred. The holder is owned by the source
  * proxy of the track, on the track's thread: a SyncTrackSourceProxy or an
  * AsyncTrackSourceProxy. The proxy shuts it down when the track no longer
- * borrows the graph track.
+ * borrows the graph track. A clone of a track on a worker gets a holder that is
+ * pending until it is initialized on the main thread, see CreatePending().
  *
  * The holder is refcounted thread-safely, may be AddRefed and Released on any
  * thread and is destroyed on the main thread when the last reference is
@@ -61,6 +63,22 @@ class GraphTrackHolder final {
       mozilla::MediaTrack* aInputTrack, MediaTrackGraph* aGraph);
 
   /**
+   * Creates a holder without a graph track yet, for a clone of a track on
+   * another thread. Any thread. InitializePending() gives it one on the main
+   * thread, which its creator ensures happens before the holder reaches a track
+   * that needs the graph track on the main thread, e.g., by being transferred.
+   */
+  static already_AddRefed<GraphTrackHolder> CreatePending();
+
+  /**
+   * Gives a pending holder its graph track of type aType in aGraph, forwarding
+   * aInputTrack if given, and resolves Available(). Without input the graph
+   * track ends at once.
+   */
+  void InitializePending(MediaSegment::Type aType, MediaTrackGraph* aGraph,
+                         mozilla::MediaTrack* aInputTrack);
+
+  /**
    * Makes the holder wait for aFence to settle before destroying the graph
    * track, and stay alive until then. The track that the holder is transferred
    * from ensures that aFence resolves after what it queued for the graph track.
@@ -70,14 +88,15 @@ class GraphTrackHolder final {
   void SetFence(GraphTrackPromise* aFence);
 
   /**
-   * Destroys the graph track, once the fence has resolved if there is one.
-   * Idempotent. The owner keeps its reference.
+   * Destroys the graph track, once the fence has resolved if there is one, and
+   * rejects Available() at once if the holder is still pending. Idempotent. The
+   * owner keeps its reference.
    */
   void Shutdown();
 
   /**
-   * The graph track, borrowed by the MediaStreamTrack. Non-null from creation
-   * until Shutdown(), and null after.
+   * The graph track, borrowed by the MediaStreamTrack. Non-null from creation,
+   * or from InitializePending() for a pending holder, until Shutdown().
    */
   ProcessedMediaTrack* GraphTrack() const {
     MOZ_ASSERT(NS_IsMainThread());
@@ -85,7 +104,9 @@ class GraphTrackHolder final {
   }
 
   /**
-   * Resolved with the graph track on creation. Any thread.
+   * Resolved with the graph track as soon as there is one, i.e., on creation
+   * unless the holder is pending, and by InitializePending(). Rejected if a
+   * pending holder is shut down, or destroyed, before that. Any thread.
    */
   RefPtr<GraphTrackPromise> Available() const { return mAvailable; }
 
@@ -97,12 +118,18 @@ class GraphTrackHolder final {
   void OnFenceSettled();
 
   // The MediaTrack representing the MediaStreamTrack in the MediaTrackGraph,
-  // which it borrows. Set on creation. Owned by us. Destroyed only in
-  // Shutdown().
+  // which it borrows. Set on creation, or by InitializePending(). Owned by us.
+  // Destroyed only in Shutdown().
   RefPtr<ProcessedMediaTrack> mTrack;
-  // The MediaInputPort connecting the input track to mTrack. Set on
-  // creation. Owned by us. Destroyed only in Shutdown().
+  // The MediaInputPort connecting the input track to mTrack. Set with mTrack,
+  // unless mTrack has no input. Owned by us. Destroyed only in Shutdown().
   RefPtr<MediaInputPort> mPort;
+  // Settles mAvailable, and is empty once it has. Resolved at construction for
+  // a holder with a graph track, resolved by InitializePending() for a pending
+  // one, and rejected by Shutdown() if still pending. Written on the creating
+  // thread before the holder is shared, and used only on the main thread after
+  // that. Available() only reads the immutable mAvailable.
+  MozPromiseHolder<GraphTrackPromise> mAvailableHolder;
   // Immutable. See Available().
   const RefPtr<GraphTrackPromise> mAvailable;
   // Pending until the previous owner's operations on mTrack have reached the

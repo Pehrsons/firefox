@@ -553,9 +553,15 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
     virtual void TrackEnabledChanged() = 0;
 
     /**
-     * Clone the proxy, for a clone of the MediaStreamTrack. The clone gets its
-     * real source synchronously: a clone of the real source if it supports
-     * it, otherwise the same real source, shared.
+     * Clone the proxy, for a clone of the MediaStreamTrack. On the main thread
+     * the clone gets its real source synchronously: a clone of the real source
+     * if it supports it, otherwise the same real source, shared. On a worker
+     * the proxy creates a pending async sink and holder, and
+     * AsyncTrackSourceSink::CreateClone dispatches InitializeClone to the main
+     * thread. That clones or shares the real source in the same way, and
+     * initializes the holder's graph track. The clone learns of it
+     * asynchronously: settings and capabilities through the sink's Canonicals,
+     * and its graph track through the holder's Available().
      */
     virtual RefPtr<SourceProxy> Clone() = 0;
 
@@ -649,8 +655,10 @@ class MediaStreamTrack : public DOMEventTargetHelper, public SupportsWeakPtr {
     const bool mHasAlpha;
 
     // The holder of the MediaStreamTrack's graph track. Null if it had ended.
-    // Declared before mSource so that it is destroyed after it, as mSource
-    // mirrors the graph track.
+    // A clone's holder is pending until initialized on the main thread, which a
+    // main-thread receiver sees done. A worker receiver waits on mReady
+    // instead. Declared before mSource so that it is destroyed after it, as
+    // mSource mirrors the graph track.
     RefPtr<GraphTrackHolder> mHolder;
     // [[source]]. The async sink of the underlying source, which keeps it alive
     // and follows it for the MediaStreamTrack while it is on another thread.

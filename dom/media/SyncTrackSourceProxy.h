@@ -100,7 +100,8 @@ class SyncTrackSourceProxy final : public MediaStreamTrack::SourceProxy,
   // unless it came with a transferred track or from Clone() for a clone. Null
   // if our track was ended from the start, and after DisconnectSource(). A
   // holder that we have always has a graph track, because it is shut down only
-  // by us, which then drops it.
+  // by us, which then drops it, and a pending one was initialized before it
+  // reached us.
   RefPtr<GraphTrackHolder> mHolder;
   // The promise of the transfer, given to our track in ConnectSource().
   RefPtr<GraphTrackPromise> mReady;

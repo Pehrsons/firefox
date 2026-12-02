@@ -381,6 +381,9 @@ already_AddRefed<MediaStreamTrack> MediaStreamTrack::FromTransferred(
   // Done up front since the track constructor needs the source.
   RefPtr<SourceProxy> source;
   if (NS_IsMainThread()) {
+    // A clone's async sink and holder are initialized by a runnable dispatched
+    // to the main thread before any message carrying the clone, so they are by
+    // now.
     source = SyncTrackSourceProxy::Create(&aData->mSource->Source(),
                                           aData->mHolder.forget(),
                                           aData->mReady.forget());
