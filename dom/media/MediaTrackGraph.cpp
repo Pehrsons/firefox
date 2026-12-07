@@ -4234,11 +4234,8 @@ AudioInputType MediaTrackGraphImpl::AudioInputDevicePreference(
   MOZ_ASSERT(OnGraphThreadOrNotRunning());
   DeviceInputTrack* t =
       mDeviceInputTrackManagerGraphThread.GetDeviceInputTrack(aID);
-  return t && t->HasVoiceInput() &&
-                 StaticPrefs::
-                     media_getusermedia_microphone_prefer_voice_stream_with_processing_enabled()
-             ? AudioInputType::Voice
-             : AudioInputType::Unknown;
+  return t && t->HasVoiceInput() ? AudioInputType::Voice
+                                 : AudioInputType::Unknown;
 }
 
 void MediaTrackGraphImpl::SetNewNativeInput() {

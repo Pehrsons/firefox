@@ -4,7 +4,10 @@
 
 #include "DeviceInputTrack.h"
 
+#include <algorithm>
+
 #include "Tracing.h"
+#include "mozilla/StaticPrefs_media.h"
 
 namespace mozilla {
 
@@ -307,12 +310,17 @@ uint32_t DeviceInputTrack::MaxRequestedInputChannels() const {
 
 bool DeviceInputTrack::HasVoiceInput() const {
   AssertOnGraphThreadOrNotRunning();
-  for (const auto& listener : mListeners) {
-    if (listener->IsVoiceInput(mGraph)) {
-      return true;
-    }
+  if (!StaticPrefs::
+          media_getusermedia_microphone_prefer_voice_stream_with_processing_enabled()) {
+    return false;
   }
-  return false;
+  // A voice stream may apply platform processing that cannot be turned off,
+  // so only use one if all listeners want it.
+  return !mListeners.IsEmpty() &&
+         std::all_of(mListeners.begin(), mListeners.end(),
+                     [&](const auto& aListener) {
+                       return aListener->IsVoiceInput(mGraph);
+                     });
 }
 
 AudioInputProcessingParamsRequest
@@ -325,6 +333,10 @@ DeviceInputTrack::UpdateRequestedProcessingParams() {
     } else {
       params = Some(listener->RequestedInputProcessingParams(mGraph));
     }
+  }
+  if (!HasVoiceInput()) {
+    // Platform processing applies to voice streams only.
+    params = Nothing();
   }
 
   if (auto p = params.valueOr(CUBEB_INPUT_PROCESSING_PARAM_NONE);

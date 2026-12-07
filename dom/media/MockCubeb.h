@@ -201,6 +201,10 @@ class MockCubebStream {
   cubeb_devid GetOutputDeviceID() const;
 
   uint32_t InputChannels() const MOZ_EXCLUDES(mMutex);
+  cubeb_stream_prefs InputPrefs() const MOZ_EXCLUDES(mMutex) {
+    MutexAutoLock l(mMutex);
+    return mInputParams.prefs;
+  }
   uint32_t OutputChannels() const MOZ_EXCLUDES(mMutex);
   uint32_t SampleRate() const MOZ_EXCLUDES(mMutex);
   uint32_t InputFrequency() const MOZ_EXCLUDES(mMutex);

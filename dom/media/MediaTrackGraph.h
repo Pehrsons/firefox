@@ -123,7 +123,8 @@ class AudioDataListenerInterface {
       MediaTrackGraph* aGraph) const = 0;
 
   /**
-   * Whether the underlying audio device is used for voice input.
+   * Whether this listener wants the underlying audio device to be opened as a
+   * voice stream. It is opened as such only if all its listeners want it.
    */
   virtual bool IsVoiceInput(MediaTrackGraph* aGraph) const = 0;
 

@@ -174,11 +174,13 @@ class DeviceInputTrack : public ProcessedMediaTrack {
   // Graph thread APIs:
   // Query audio settings from its users.
   uint32_t MaxRequestedInputChannels() const;
+  // Whether the device should be opened as a voice stream, i.e. voice streams
+  // are preferred and all listeners want voice input.
   bool HasVoiceInput() const;
-  // Query for the aggregated form of processing params from all consumers. If
-  // different from the previous call, the generation is updated and listeners
-  // notified that new processing params are being requested. The caller is
-  // responsible for performing the request.
+  // Query for the aggregated form of processing params from all consumers, or
+  // no params if not HasVoiceInput(). If different from the previous call, the
+  // generation is updated and listeners notified that new processing params are
+  // being requested. The caller is responsible for performing the request.
   [[nodiscard]] AudioInputProcessingParamsRequest
   UpdateRequestedProcessingParams();
   // Signal to listeners that the requested platform processing params is about
