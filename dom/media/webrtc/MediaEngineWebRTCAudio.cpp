@@ -555,6 +555,24 @@ bool AudioInputProcessing::IsPassThrough(MediaTrackGraph* aGraph) const {
   return !(aec(config) || agc(config) || ns(config));
 }
 
+bool AudioInputProcessing::IsVoiceInput(MediaTrackGraph* aGraph) const {
+  aGraph->AssertOnGraphThread();
+  if (mPlatformProcessingEnabled &&
+      mPlatformProcessingSetError.valueOr(CUBEB_OK) !=
+          CUBEB_ERROR_NOT_SUPPORTED) {
+    // A voice stream without platform echo cancellation is of no use, and on
+    // macOS it has been observed to severely lower the volume of the builtin
+    // mic. With no platform echo cancellation, process in libwebrtc on a
+    // regular stream.
+    return RequestedInputProcessingParams(aGraph) &
+           CUBEB_INPUT_PROCESSING_PARAM_ECHO_CANCELLATION;
+  }
+  // If we're passing data directly without AEC or any other process, this
+  // means that all voice-processing has been disabled intentionaly. In this
+  // case, consider that the device is not used for voice input.
+  return !IsPassThrough(aGraph);
+}
+
 void AudioInputProcessing::PassThroughChanged(MediaTrackGraph* aGraph) {
   aGraph->AssertOnGraphThread();
 
@@ -578,7 +596,7 @@ uint32_t AudioInputProcessing::GetRequestedInputChannelCount() const {
   return mSettings.mChannels;
 }
 
-void AudioInputProcessing::RequestedInputChannelCountChanged(
+void AudioInputProcessing::RequestedInputDeviceConfigChanged(
     MediaTrackGraph* aGraph, CubebUtils::AudioDeviceID aDeviceId) {
   aGraph->ReevaluateInputDevice(aDeviceId);
 }
@@ -1168,6 +1186,10 @@ void AudioInputProcessing::ApplySettings(MediaTrackGraph* aGraph,
   TRACE("AudioInputProcessing::ApplySettings");
   aGraph->AssertOnGraphThread();
 
+  // Read previous state before it is modified below.
+  uint32_t oldChannelCount = GetRequestedInputChannelCount();
+  bool wasVoiceInput = IsVoiceInput(aGraph);
+
   // CUBEB_ERROR_NOT_SUPPORTED means the backend does not support platform
   // processing. In that case, leave the error in place so we don't request
   // processing anew.
@@ -1176,13 +1198,11 @@ void AudioInputProcessing::ApplySettings(MediaTrackGraph* aGraph,
     mPlatformProcessingSetError = Nothing();
   }
 
-  // Read previous state from mSettings.
-  uint32_t oldChannelCount = GetRequestedInputChannelCount();
-
   ApplySettingsInternal(aGraph, aSettings);
 
-  if (oldChannelCount != GetRequestedInputChannelCount()) {
-    RequestedInputChannelCountChanged(aGraph, aDeviceID);
+  if (oldChannelCount != GetRequestedInputChannelCount() ||
+      wasVoiceInput != IsVoiceInput(aGraph)) {
+    RequestedInputDeviceConfigChanged(aGraph, aDeviceID);
   }
 }
 

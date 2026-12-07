@@ -493,6 +493,68 @@ TEST(TestAudioInputProcessing, EnabledPlatformProcessing)
   graph->Destroy();
 }
 
+TEST(TestAudioInputProcessing, VoiceInput)
+{
+  const TrackRate rate = 44100;
+  const uint32_t channels = 1;
+  auto graph = MakeRefPtr<NiceMock<MockGraph>>(rate);
+  graph->Init(channels);
+
+  auto aip = MakeRefPtr<AudioInputProcessing>(channels);
+
+  MediaEnginePrefs settings;
+  settings.mUsePlatformProcessing = true;
+  settings.mAecOn = true;
+  settings.mNoiseOn = true;
+  aip->ApplySettings(graph, nullptr, settings);
+  EXPECT_TRUE(aip->IsVoiceInput(graph));
+
+  // With platform processing but no echo cancellation, a voice stream would
+  // bring no echo cancellation, so libwebrtc processes a regular stream.
+  settings.mAecOn = false;
+  settings.mAgcOn = true;
+  aip->ApplySettings(graph, nullptr, settings);
+  EXPECT_FALSE(aip->IsPassThrough(graph));
+  EXPECT_FALSE(aip->IsVoiceInput(graph));
+
+  // A failure to apply platform processing falls back to a regular stream.
+  settings.mAecOn = true;
+  aip->ApplySettings(graph, nullptr, settings);
+  EXPECT_TRUE(aip->IsVoiceInput(graph));
+  aip->NotifySetRequestedInputProcessingParams(
+      graph, 1, aip->RequestedInputProcessingParams(graph));
+  aip->NotifySetRequestedInputProcessingParamsResult(graph, 1,
+                                                     Err(CUBEB_ERROR));
+  EXPECT_FALSE(aip->IsVoiceInput(graph));
+
+  // Applying settings again retries platform processing.
+  aip->ApplySettings(graph, nullptr, settings);
+  EXPECT_TRUE(aip->IsVoiceInput(graph));
+
+  // Without platform processing support any processing wants a voice stream.
+  aip->NotifySetRequestedInputProcessingParams(
+      graph, 2, aip->RequestedInputProcessingParams(graph));
+  aip->NotifySetRequestedInputProcessingParamsResult(
+      graph, 2, Err(CUBEB_ERROR_NOT_SUPPORTED));
+  settings.mAecOn = false;
+  aip->ApplySettings(graph, nullptr, settings);
+  EXPECT_TRUE(aip->IsVoiceInput(graph));
+
+  // Same without platform processing enabled.
+  settings.mUsePlatformProcessing = false;
+  aip->ApplySettings(graph, nullptr, settings);
+  EXPECT_TRUE(aip->IsVoiceInput(graph));
+
+  // No processing wants no voice stream.
+  settings.mAgcOn = false;
+  settings.mNoiseOn = false;
+  aip->ApplySettings(graph, nullptr, settings);
+  EXPECT_TRUE(aip->IsPassThrough(graph));
+  EXPECT_FALSE(aip->IsVoiceInput(graph));
+
+  graph->Destroy();
+}
+
 namespace webrtc {
 bool operator==(const AudioProcessing::Config& aLhs,
                 const AudioProcessing::Config& aRhs) {

@@ -666,6 +666,8 @@ void NonNativeInputTrack::ReevaluateProcessingParams() {
                                            generation,
                                            result = std::move(result)] {
           NotifySetRequestedProcessingParamsResult(Graph(), generation, result);
+          // A failure may have changed whether the listeners want voice input.
+          Graph()->ReevaluateInputDevice(mDeviceId);
         });
       });
 }

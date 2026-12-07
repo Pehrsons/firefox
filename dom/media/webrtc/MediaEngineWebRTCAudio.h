@@ -127,13 +127,7 @@ class AudioInputProcessing : public AudioDataListener {
 
   void ProcessOutputData(AudioProcessingTrack* aTrack,
                          const AudioChunk& aChunk);
-  bool IsVoiceInput(MediaTrackGraph* aGraph) const override {
-    // If we're passing data directly without AEC or any other process, this
-    // means that all voice-processing has been disabled intentionaly. In this
-    // case, consider that the device is not used for voice input.
-    return !IsPassThrough(aGraph) ||
-           mPlatformProcessingSetParams != CUBEB_INPUT_PROCESSING_PARAM_NONE;
-  }
+  bool IsVoiceInput(MediaTrackGraph* aGraph) const override;
 
   // Start processing data. Note that ApplySettings must be called prior to
   // Start().
@@ -211,7 +205,7 @@ class AudioInputProcessing : public AudioDataListener {
   webrtc::AudioProcessing::Config ConfigForPrefs(
       MediaTrackGraph* aGraph, const MediaEnginePrefs& aPrefs) const;
   void PassThroughChanged(MediaTrackGraph* aGraph);
-  void RequestedInputChannelCountChanged(MediaTrackGraph* aGraph,
+  void RequestedInputDeviceConfigChanged(MediaTrackGraph* aGraph,
                                          CubebUtils::AudioDeviceID aDeviceId);
   void EnsurePacketizer(AudioProcessingTrack* aTrack);
   void EnsureAudioProcessing(AudioProcessingTrack* aTrack);
