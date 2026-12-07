@@ -69,6 +69,36 @@ using testing::StrictMock;
 
 namespace {
 #ifdef MOZ_WEBRTC
+class MOZ_RAII ScopedBoolPref {
+ public:
+  ScopedBoolPref(const char* aPrefName, bool aValue)
+      : mPrefName(aPrefName),
+        mHadUserValue(Preferences::HasUserValue(aPrefName)),
+        mOriginalValue(Preferences::GetBool(aPrefName, false)) {
+    MOZ_ASSERT(NS_IsMainThread());
+    MOZ_ALWAYS_SUCCEEDS(Preferences::SetBool(mPrefName, aValue));
+  }
+
+  ~ScopedBoolPref() {
+    MOZ_ASSERT(NS_IsMainThread());
+    if (mHadUserValue) {
+      MOZ_ALWAYS_SUCCEEDS(Preferences::SetBool(mPrefName, mOriginalValue));
+    } else {
+      MOZ_ALWAYS_SUCCEEDS(Preferences::ClearUser(mPrefName));
+    }
+  }
+
+  ScopedBoolPref(const ScopedBoolPref&) = delete;
+  ScopedBoolPref& operator=(const ScopedBoolPref&) = delete;
+  ScopedBoolPref(ScopedBoolPref&&) = delete;
+  ScopedBoolPref& operator=(ScopedBoolPref&&) = delete;
+
+ private:
+  const char* mPrefName;
+  const bool mHadUserValue;
+  const bool mOriginalValue;
+};
+
 /*
  * Common ControlMessages
  */
@@ -1637,6 +1667,103 @@ TEST_WithTailDispatch(TestAudioTrackGraph, AudioProcessingTrack) {
   // The waveform from AudioGenerator starts at 0, but we don't control its
   // ending, so we expect a discontinuity there.
   EXPECT_LE(nrDiscontinuities, 1U);
+}
+
+TEST_WithTailDispatch(TestAudioTrackGraph,
+                      ProcessedInputWithoutVoicePreference) {
+  ScopedBoolPref preferVoice(
+      "media.getusermedia.microphone."
+      "prefer_voice_stream_with_processing.enabled",
+      false);
+
+  MockCubeb* cubeb = new MockCubeb();
+  CubebUtils::ForceSetCubebContext(cubeb->AsCubebContext());
+  auto unforcer = WaitFor(cubeb->ForceAudioThread()).unwrap();
+  (void)unforcer;
+
+  MediaTrackGraph* graph = MediaTrackGraphImpl::GetInstance(
+      MediaTrackGraph::SYSTEM_THREAD_DRIVER, /*Window ID*/ 1,
+      CubebUtils::PreferredSampleRate(/* aShouldResistFingerprinting */ false),
+      nullptr, AbstractThread::MainThread());
+
+  const CubebUtils::AudioDeviceID deviceId = (CubebUtils::AudioDeviceID)1;
+
+  RefPtr<AudioProcessingTrack> processingTrack;
+  RefPtr<ProcessedMediaTrack> outputTrack;
+  RefPtr<MediaInputPort> port;
+  RefPtr<AudioInputProcessing> listener;
+  DispatchFunction([&] {
+    processingTrack = AudioProcessingTrack::Create(graph);
+    outputTrack = graph->CreateForwardedInputTrack(MediaSegment::AUDIO);
+    outputTrack->QueueSetAutoend(false);
+    outputTrack->AddAudioOutput(reinterpret_cast<void*>(1), nullptr);
+    port = outputTrack->AllocateInputPort(processingTrack);
+
+    listener = new AudioInputProcessing(2);
+    processingTrack->SetInputProcessing(listener);
+    processingTrack->GraphImpl()->AppendMessage(
+        std::make_unique<StartInputProcessing>(processingTrack, listener));
+    processingTrack->ConnectDeviceInput(deviceId, listener,
+                                        PRINCIPAL_HANDLE_NONE);
+
+    MediaEnginePrefs settings;
+    settings.mChannels = 2;
+    settings.mAgcOn = true;
+    settings.mUsePlatformProcessing = false;
+    QueueApplySettings(processingTrack, listener, settings);
+  });
+
+  RefPtr<SmartMockCubebStream> stream = WaitFor(cubeb->StreamInitEvent());
+  if (!stream->mHasInput) {
+    stream = WaitFor(cubeb->StreamInitEvent());
+  }
+  ASSERT_TRUE(stream->mHasInput);
+
+  using PreferencePromise =
+      MozPromise<AudioInputType, nsresult, /* IsExclusive = */ true>;
+  struct PreferenceMessage : public ControlMessage {
+    const CubebUtils::AudioDeviceID mDeviceId;
+    MozPromiseHolder<PreferencePromise> mHolder;
+
+    PreferenceMessage(AudioProcessingTrack* aTrack,
+                      CubebUtils::AudioDeviceID aDeviceId,
+                      MozPromiseHolder<PreferencePromise>&& aHolder)
+        : ControlMessage(aTrack),
+          mDeviceId(aDeviceId),
+          mHolder(std::move(aHolder)) {}
+
+    void Run() override {
+      const AudioInputType preference =
+          mTrack->GraphImpl()->AudioInputDevicePreference(mDeviceId);
+      MOZ_ALWAYS_SUCCEEDS(mTrack->GraphImpl()->Dispatch(NS_NewRunnableFunction(
+          "TestAudioTrackGraph::PreferenceMessage",
+          [holder = std::move(mHolder), preference]() mutable {
+            holder.Resolve(preference, __func__);
+          })));
+    }
+  };
+
+  MozPromiseHolder<PreferencePromise> holder;
+  RefPtr<PreferencePromise> preference = holder.Ensure(__func__);
+  DispatchFunction([&] {
+    processingTrack->GraphImpl()->AppendMessage(
+        std::make_unique<PreferenceMessage>(processingTrack, deviceId,
+                                            std::move(holder)));
+  });
+  Result<AudioInputType, nsresult> result = WaitFor(preference);
+  ASSERT_TRUE(result.isOk());
+  EXPECT_EQ(result.unwrap(), AudioInputType::Unknown);
+
+  DispatchFunction([&] {
+    outputTrack->RemoveAudioOutput((void*)1);
+    outputTrack->Destroy();
+    port->Destroy();
+    processingTrack->GraphImpl()->AppendMessage(
+        std::make_unique<StopInputProcessing>(processingTrack, listener));
+    processingTrack->DisconnectDeviceInput();
+    processingTrack->Destroy();
+  });
+  WaitFor(cubeb->StreamDestroyEvent());
 }
 
 TEST_WithTailDispatch(TestAudioTrackGraph, ReConnectDeviceInput) {
