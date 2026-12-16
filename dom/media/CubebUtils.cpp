@@ -9,6 +9,7 @@
 #include "mozilla/AbstractThread.h"
 #include "mozilla/Components.h"
 #include "mozilla/Logging.h"
+#include "mozilla/Maybe.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/SharedThreadPool.h"
 #include "mozilla/Sprintf.h"
@@ -40,6 +41,7 @@
 #endif
 #include <cmath>
 #include <thread>
+#include <tuple>
 
 #include "CallbackThreadRegistry.h"
 #include "CubebDeviceEnumerator.h"
@@ -70,9 +72,22 @@
 #define PREF_CUBEB_SANDBOX "media.cubeb.sandbox"
 #define PREF_AUDIOIPC_STACK_SIZE "media.audioipc.stack_size"
 #define PREF_AUDIOIPC_SHM_AREA_SIZE "media.audioipc.shm_area_size"
+#define PREF_CUBEB_MACOS_AGGREGATE_DEVICE \
+  "media.cubeb.macos.aggregate_device.enabled"
+#define PREF_CUBEB_DUPLEX_DRIFT_TARGET_MS "media.cubeb.duplex_drift.target_ms"
+#define PREF_CUBEB_DUPLEX_DRIFT_MAX_MS "media.cubeb.duplex_drift.max_ms"
+#define PREF_CUBEB_DUPLEX_DRIFT_SILENCE_THRESHOLD_DBFS \
+  "media.cubeb.duplex_drift.silence_threshold_dbfs"
+#define PREF_CUBEB_DUPLEX_DRIFT_MODE "media.cubeb.duplex_drift.mode"
 
 #if defined(XP_LINUX) || defined(XP_MACOSX) || defined(XP_WIN)
 #  define MOZ_CUBEB_REMOTING
+#endif
+
+extern "C" void cubeb_resampler_set_reclock_params(uint32_t, uint32_t, float,
+                                                   int);
+#ifdef MOZ_AUDIOUNIT_RUST
+extern "C" void audiounit_rust_set_aggregate_device_enabled(bool);
 #endif
 
 namespace mozilla {
@@ -249,6 +264,38 @@ void GetPrefAndSetString(const char* aPref, StaticAutoPtr<char>& aStorage) {
   }
 }
 
+void ApplyDuplexDriftPrefs() {
+  const uint32_t targetMs = StaticPrefs::media_cubeb_duplex_drift_target_ms();
+  const uint32_t maxMs = StaticPrefs::media_cubeb_duplex_drift_max_ms();
+  const float silenceThresholdDbfs = static_cast<float>(
+      StaticPrefs::media_cubeb_duplex_drift_silence_threshold_dbfs());
+  const int mode =
+      static_cast<int>(StaticPrefs::media_cubeb_duplex_drift_mode());
+  const bool aggregateDeviceEnabled =
+      StaticPrefs::media_cubeb_macos_aggregate_device_enabled();
+
+  // Each of the prefs notifies on startup, so only apply actual changes.
+  static Maybe<std::tuple<uint32_t, uint32_t, float, int, bool>> sApplied;
+  const auto values = std::make_tuple(targetMs, maxMs, silenceThresholdDbfs,
+                                      mode, aggregateDeviceEnabled);
+  if (sApplied == Some(values)) {
+    return;
+  }
+  sApplied = Some(values);
+
+  cubeb_resampler_set_reclock_params(targetMs, maxMs, silenceThresholdDbfs,
+                                     mode);
+#ifdef MOZ_AUDIOUNIT_RUST
+  audiounit_rust_set_aggregate_device_enabled(aggregateDeviceEnabled);
+#endif
+
+  MOZ_LOG_FMT(gCubebLog, LogLevel::Info,
+              "duplex drift: target_ms={} max_ms={} silence_threshold_dbfs={} "
+              "mode={}, aggregate_device_enabled={}",
+              targetMs, maxMs, silenceThresholdDbfs, mode,
+              aggregateDeviceEnabled);
+}
+
 void PrefChanged(const char* aPref, void* aClosure) {
   if (strcmp(aPref, PREF_VOLUME_SCALE) == 0) {
     nsAutoCString value;
@@ -404,6 +451,13 @@ void PrefChanged(const char* aPref, void* aClosure) {
     MOZ_LOG_FMT(gCubebLog, LogLevel::Verbose, "{}: {}",
                 PREF_CUBEB_OUTPUT_VOICE_ROUTING,
                 sRouteOutputAsVoice ? "true" : "false");
+  } else if (strcmp(aPref, PREF_CUBEB_MACOS_AGGREGATE_DEVICE) == 0 ||
+             strcmp(aPref, PREF_CUBEB_DUPLEX_DRIFT_TARGET_MS) == 0 ||
+             strcmp(aPref, PREF_CUBEB_DUPLEX_DRIFT_MAX_MS) == 0 ||
+             strcmp(aPref, PREF_CUBEB_DUPLEX_DRIFT_SILENCE_THRESHOLD_DBFS) ==
+                 0 ||
+             strcmp(aPref, PREF_CUBEB_DUPLEX_DRIFT_MODE) == 0) {
+    ApplyDuplexDriftPrefs();
   }
 }
 
@@ -802,6 +856,11 @@ static const char* gInitCallbackPrefs[] = {
     PREF_CUBEB_SANDBOX,
     PREF_AUDIOIPC_STACK_SIZE,
     PREF_AUDIOIPC_SHM_AREA_SIZE,
+    PREF_CUBEB_MACOS_AGGREGATE_DEVICE,
+    PREF_CUBEB_DUPLEX_DRIFT_TARGET_MS,
+    PREF_CUBEB_DUPLEX_DRIFT_MAX_MS,
+    PREF_CUBEB_DUPLEX_DRIFT_SILENCE_THRESHOLD_DBFS,
+    PREF_CUBEB_DUPLEX_DRIFT_MODE,
 };
 
 static const char* gCallbackPrefs[] = {

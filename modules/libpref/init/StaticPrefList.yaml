@@ -12799,6 +12799,40 @@
   mirror: always
   value: 0
 
+# Target depth, in milliseconds, of the input buffer that cubeb's duplex
+# reclocking keeps ahead of the resampler.
+- name: media.cubeb.duplex_drift.target_ms
+  type: RelaxedAtomicUint32
+  mirror: always
+  value: 20
+
+# Input buffer depth, in milliseconds, above which cubeb's duplex reclocking
+# drops frames.
+- name: media.cubeb.duplex_drift.max_ms
+  type: RelaxedAtomicUint32
+  mirror: always
+  value: 60
+
+# Level, in dBFS, under which cubeb's duplex reclocking considers input to be
+# silence.
+- name: media.cubeb.duplex_drift.silence_threshold_dbfs
+  type: RelaxedAtomicInt32
+  mirror: always
+  value: -50
+
+# 0 hard corrections only, 1 also correct during silence.
+- name: media.cubeb.duplex_drift.mode
+  type: RelaxedAtomicUint32
+  mirror: always
+  value: 1
+
+# Whether macOS duplex streams use aggregate devices. Their drift compensation
+# causes the "robotic voice".
+- name: media.cubeb.macos.aggregate_device.enabled
+  type: RelaxedAtomicBool
+  mirror: always
+  value: true
+
 # Enable lazy loading for media elements (video and audio)
 - name: media.lazy_loading.enabled
   type: RelaxedAtomicBool
