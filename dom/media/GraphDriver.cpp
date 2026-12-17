@@ -498,9 +498,7 @@ AudioCallbackDriver::AudioCallbackDriver(
   NS_WARNING_ASSERTION(mOutputChannelCount != 0,
                        "Invalid output channel count");
 
-  if (aAudioInputType == AudioInputType::Voice &&
-      StaticPrefs::
-          media_getusermedia_microphone_prefer_voice_stream_with_processing_enabled()) {
+  if (aAudioInputType == AudioInputType::Voice) {
     LOG(LogLevel::Debug,
         ("{}: AudioCallbackDriver {} ctor - using VOICE and requesting input "
          "processing params {} (Gen {}).",
