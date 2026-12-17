@@ -229,6 +229,10 @@ class MockCubebStream {
 
   // For RunningMode::Manual, drive this MockCubebStream forward.
   KeepProcessing ManualDataCallback(long aNrFrames) MOZ_EXCLUDES(mMutex);
+  // Like ManualDataCallback, but with no input buffer for a duplex stream, as
+  // if the input had not delivered any frames for this callback.
+  KeepProcessing ManualDataCallbackWithoutInput(long aNrFrames)
+      MOZ_EXCLUDES(mMutex);
 
   // For RunningMode::Manual, notify the client of a DeviceChanged event
   // synchronously.
@@ -265,7 +269,8 @@ class MockCubebStream {
   uint32_t OutputChannelsLocked() const MOZ_REQUIRES(mMutex);
   uint32_t SampleRateLocked() const MOZ_REQUIRES(mMutex);
   uint32_t InputFrequencyLocked() const MOZ_REQUIRES(mMutex);
-  KeepProcessing Process(long aNrFrames) MOZ_REQUIRES(mMutex);
+  KeepProcessing Process(long aNrFrames, bool aWithInput = true)
+      MOZ_REQUIRES(mMutex);
   KeepProcessing Process10Ms();
 
  public:

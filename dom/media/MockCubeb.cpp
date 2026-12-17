@@ -472,21 +472,29 @@ KeepProcessing MockCubebStream::ManualDataCallback(long aNrFrames) {
   return Process(aNrFrames);
 }
 
-KeepProcessing MockCubebStream::Process(long aNrFrames) {
+KeepProcessing MockCubebStream::ManualDataCallbackWithoutInput(long aNrFrames) {
+  MOZ_RELEASE_ASSERT(mRunningMode == RunningMode::Manual);
+  MOZ_RELEASE_ASSERT(aNrFrames <= kMaxNrFrames);
+  MutexAutoLock l(mMutex);
+  return Process(aNrFrames, /* aWithInput */ false);
+}
+
+KeepProcessing MockCubebStream::Process(long aNrFrames, bool aWithInput) {
   mMutex.AssertCurrentThreadOwns();
   if (!mState || *mState != CUBEB_STATE_STARTED) {
     return KeepProcessing::InvalidState;
   }
-  if (mInputParams.rate) {
+  const bool withInput = mHasInput && aWithInput;
+  if (mInputParams.rate && withInput) {
     mAudioGenerator.GenerateInterleaved(mInputBuffer, aNrFrames);
   }
   cubeb_stream* stream = AsCubebStreamLocked();
   const long outframes =
-      mDataCallback(stream, mUserPtr, mHasInput ? mInputBuffer : nullptr,
+      mDataCallback(stream, mUserPtr, withInput ? mInputBuffer : nullptr,
                     mHasOutput ? mOutputBuffer : nullptr, aNrFrames);
 
   if (outframes > 0) {
-    if (mInputRecordingEnabled && mHasInput) {
+    if (mInputRecordingEnabled && withInput) {
       mRecordedInput.AppendElements(mInputBuffer,
                                     outframes * InputChannelsLocked());
     }
