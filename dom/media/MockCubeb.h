@@ -188,7 +188,8 @@ class MockCubebStream {
   int RegisterDeviceChangedCallback(
       cubeb_device_changed_callback aDeviceChangedCallback)
       MOZ_EXCLUDES(mMutex);
-  int SetInputProcessingParams(cubeb_input_processing_params aParams);
+  int SetInputProcessingParams(cubeb_input_processing_params aParams)
+      MOZ_EXCLUDES(mMutex);
 
   cubeb_stream* AsCubebStream() MOZ_EXCLUDES(mMutex);
   static MockCubebStream* AsMock(cubeb_stream* aStream);
@@ -204,6 +205,12 @@ class MockCubebStream {
   cubeb_stream_prefs InputPrefs() const MOZ_EXCLUDES(mMutex) {
     MutexAutoLock l(mMutex);
     return mInputParams.prefs;
+  }
+  // The input processing params last successfully set on this stream.
+  cubeb_input_processing_params InputProcessingParams() const
+      MOZ_EXCLUDES(mMutex) {
+    MutexAutoLock l(mMutex);
+    return mInputProcessingParams;
   }
   uint32_t OutputChannels() const MOZ_EXCLUDES(mMutex);
   uint32_t SampleRate() const MOZ_EXCLUDES(mMutex);
@@ -308,6 +315,8 @@ class MockCubebStream {
   // The stream params
   cubeb_stream_params mOutputParams MOZ_GUARDED_BY(mMutex) = {};
   cubeb_stream_params mInputParams MOZ_GUARDED_BY(mMutex) = {};
+  cubeb_input_processing_params mInputProcessingParams MOZ_GUARDED_BY(mMutex) =
+      CUBEB_INPUT_PROCESSING_PARAM_NONE;
   /* Device IDs */
   const cubeb_devid mInputDeviceID;
   const cubeb_devid mOutputDeviceID;

@@ -289,6 +289,10 @@ class NonNativeInputTrack final : public DeviceInputTrack {
  private:
   ~NonNativeInputTrack() = default;
 
+  // Request aRequest from mAudioSource and notify listeners of the result.
+  void SetRequestedProcessingParams(
+      const AudioInputProcessingParamsRequest& aRequest);
+
   // Graph thread only.
   RefPtr<AudioInputSource> mAudioSource;
   AudioInputSource::Id mSourceIdNumber;

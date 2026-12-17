@@ -299,7 +299,12 @@ int MockCubebStream::SetInputProcessingParams(
   if ((supported & aParams) != aParams) {
     return CUBEB_ERROR_INVALID_PARAMETER;
   }
-  return mock->InputProcessingApplyRv();
+  int rv = mock->InputProcessingApplyRv();
+  if (rv == CUBEB_OK) {
+    MutexAutoLock l(mMutex);
+    mInputProcessingParams = aParams;
+  }
+  return rv;
 }
 
 cubeb_stream* MockCubebStream::AsCubebStream() {

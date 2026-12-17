@@ -579,7 +579,13 @@ void NonNativeInputTrack::StartAudio(
 #endif
   mAudioSource = std::move(aAudioInputSource);
   mAudioSource->Init();
-  ReevaluateProcessingParams();
+  auto request = UpdateRequestedProcessingParams();
+  mRequestedProcessingParamsGeneration = request.mGeneration;
+  // A new source has no params applied, which listeners already assume for a
+  // NONE request.
+  if (request.mParams != CUBEB_INPUT_PROCESSING_PARAM_NONE) {
+    SetRequestedProcessingParams(request);
+  }
   mAudioSource->Start();
 }
 
@@ -646,30 +652,39 @@ void NonNativeInputTrack::ReevaluateProcessingParams() {
   if (mRequestedProcessingParamsGeneration == request.mGeneration) {
     return;
   }
-  auto generation = mRequestedProcessingParamsGeneration = request.mGeneration;
-  auto params = request.mParams;
+  mRequestedProcessingParamsGeneration = request.mGeneration;
+  SetRequestedProcessingParams(request);
+}
+
+void NonNativeInputTrack::SetRequestedProcessingParams(
+    const AudioInputProcessingParamsRequest& aRequest) {
+  AssertOnGraphThread();
+  MOZ_ASSERT(mAudioSource);
   using Promise = AudioInputSource::SetRequestedProcessingParamsPromise;
-  mAudioSource->SetRequestedProcessingParams(params)->Then(
-      GetMainThreadSerialEventTarget(), __func__,
-      [this, self = RefPtr(this),
-       generation](Promise::ResolveOrRejectValue&& aValue) {
-        if (IsDestroyed()) {
-          return;
-        }
-        auto result = ([&]() -> Result<cubeb_input_processing_params, int> {
-          if (aValue.IsResolve()) {
-            return aValue.ResolveValue();
-          }
-          return Err(aValue.RejectValue());
-        })();
-        QueueControlMessageWithNoShutdown([this, self = RefPtr(this),
-                                           generation,
-                                           result = std::move(result)] {
-          NotifySetRequestedProcessingParamsResult(Graph(), generation, result);
-          // A failure may have changed whether the listeners want voice input.
-          Graph()->ReevaluateInputDevice(mDeviceId);
-        });
-      });
+  mAudioSource->SetRequestedProcessingParams(aRequest.mParams)
+      ->Then(GetMainThreadSerialEventTarget(), __func__,
+             [this, self = RefPtr(this), generation = aRequest.mGeneration](
+                 Promise::ResolveOrRejectValue&& aValue) {
+               if (IsDestroyed()) {
+                 return;
+               }
+               auto result =
+                   ([&]() -> Result<cubeb_input_processing_params, int> {
+                     if (aValue.IsResolve()) {
+                       return aValue.ResolveValue();
+                     }
+                     return Err(aValue.RejectValue());
+                   })();
+               QueueControlMessageWithNoShutdown([this, self = RefPtr(this),
+                                                  generation,
+                                                  result = std::move(result)] {
+                 NotifySetRequestedProcessingParamsResult(Graph(), generation,
+                                                          result);
+                 // A failure may have changed whether the listeners want voice
+                 // input.
+                 Graph()->ReevaluateInputDevice(mDeviceId);
+               });
+             });
 }
 
 #ifdef DEBUG
