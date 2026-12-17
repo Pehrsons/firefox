@@ -181,7 +181,8 @@ class DeviceInputTrack : public ProcessedMediaTrack {
   // Query for the aggregated form of processing params from all consumers, for
   // a stream of type aStreamType. Platform processing applies to voice streams
   // only, so no params are requested for other types. If different from the
-  // previous call, the generation is updated and listeners notified that new
+  // previous call, or if params are requested again after the previous request
+  // failed, the generation is updated and listeners notified that new
   // processing params are being requested. The caller is responsible for
   // performing the request.
   [[nodiscard]] AudioInputProcessingParamsRequest

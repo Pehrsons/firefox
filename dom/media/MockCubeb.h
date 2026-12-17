@@ -543,7 +543,7 @@ class MockCubeb {
   std::pair<cubeb_input_processing_params, int>
       mSupportedInputProcessingParams = std::make_pair(
           CUBEB_INPUT_PROCESSING_PARAM_NONE, CUBEB_ERROR_NOT_SUPPORTED);
-  int mInputProcessingParamsApplyRv = CUBEB_OK;
+  Atomic<int> mInputProcessingParamsApplyRv{CUBEB_OK};
   const RunningMode mRunningMode;
   Atomic<bool> mStreamInitErrorState;
   // Output latency applied to each stream created by this context.

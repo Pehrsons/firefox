@@ -3483,7 +3483,11 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessing) {
                     graph, 3, CUBEB_INPUT_PROCESSING_PARAM_ECHO_CANCELLATION));
     EXPECT_CALL(*listener, NotifySetRequestedInputProcessingParamsResult(
                                graph, 3, Eq(std::ref(errorResult))))
-        .WillOnce([&] { ++numProcessingParamsResults; });
+        .WillOnce([&] {
+          // Let the request that follows succeed.
+          cubeb->SetInputProcessingApplyRv(CUBEB_OK);
+          ++numProcessingParamsResults;
+        });
     // After requesting None, because of the previous error.
     EXPECT_CALL(*listener, NotifySetRequestedInputProcessingParams(
                                graph, 4, CUBEB_INPUT_PROCESSING_PARAM_NONE));
@@ -3557,17 +3561,20 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessing) {
       .WillRepeatedly(Return(CUBEB_INPUT_PROCESSING_PARAM_NOISE_SUPPRESSION));
   waitForResult(2);
 
-  // Test with returning error on new request.
+  // Test with returning error on new request. Like AudioInputProcessing, the
+  // listener requests no params after the error, or the request is retried.
   cubeb->SetInputProcessingApplyRv(CUBEB_ERROR);
-  EXPECT_CALL(*listener, RequestedInputProcessingParams)
-      .WillRepeatedly(Return(CUBEB_INPUT_PROCESSING_PARAM_ECHO_CANCELLATION));
+  EXPECT_CALL(*listener, RequestedInputProcessingParams).WillRepeatedly([&] {
+    return numProcessingParamsResults >= 3
+               ? CUBEB_INPUT_PROCESSING_PARAM_NONE
+               : CUBEB_INPUT_PROCESSING_PARAM_ECHO_CANCELLATION;
+  });
   waitForResult(3);
 
   // Test unsetting all params.
-  cubeb->SetInputProcessingApplyRv(CUBEB_OK);
+  waitForResult(4);
   EXPECT_CALL(*listener, RequestedInputProcessingParams)
       .WillRepeatedly(Return(CUBEB_INPUT_PROCESSING_PARAM_NONE));
-  waitForResult(4);
 
   // Switch driver.
   EXPECT_CALL(*listener, RequestedInputChannelCount).WillRepeatedly(Return(2));
@@ -5279,8 +5286,8 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   constexpr int lateListenerResults = firstListenerResults + 1;
   constexpr uint32_t channelCount = 1;
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
-  cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
-  cubeb->SetInputProcessingApplyRv(CUBEB_ERROR);
+  cubeb->SetSupportedInputProcessingParams(CUBEB_INPUT_PROCESSING_PARAM_NONE,
+                                           CUBEB_ERROR_NOT_SUPPORTED);
   CubebUtils::ForceSetCubebContext(cubeb->AsCubebContext());
 
   MediaTrackGraph* graph = MediaTrackGraphImpl::GetInstance(
@@ -5291,10 +5298,11 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   const CubebUtils::AudioDeviceID device = (CubebUtils::AudioDeviceID)1;
 
   const Result<cubeb_input_processing_params, int> errorResult(
-      Err(CUBEB_ERROR));
+      Err(CUBEB_ERROR_NOT_SUPPORTED));
   Atomic<int> numResults(0);
   // The listeners keep wanting a voice stream after the failure, so that the
-  // failure remains the result of the current request.
+  // failure remains the result of the current request. A failure other than
+  // the platform not supporting processing would be retried.
   const auto makeListener = [&] {
     auto listener = MakeRefPtr<MockAudioDataListener>();
     EXPECT_CALL(*listener, IsVoiceInput).WillRepeatedly(Return(true));
@@ -5341,6 +5349,98 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
     lateTrack->Destroy();
     firstTrack->RemoveListener(fallbackListener);
     firstTrack->Destroy();
+  });
+  ProcessEventQueue();
+  DispatchFunction([&] {
+    EXPECT_EQ(stream->ManualDataCallback(0),
+              MockCubebStream::KeepProcessing::No);
+  });
+  RefPtr<SmartMockCubebStream> destroyedStream =
+      WaitFor(cubeb->StreamDestroyEvent());
+  EXPECT_EQ(destroyedStream.get(), stream.get());
+  {
+    NativeInputTrack* native = graph->GetNativeInputTrackMainThread();
+    ASSERT_TRUE(!native);
+  }
+}
+
+TEST_WithTailDispatch(TestAudioTrackGraph,
+                      PlatformProcessingRetryAfterFailure) {
+  constexpr cubeb_input_processing_params voiceParams = kEchoAndNoiseParams;
+  // Each request takes the next generation from the graph, also a retry of the
+  // same params.
+  constexpr int failedGeneration = 1;
+  constexpr int retryGeneration = failedGeneration + 1;
+  constexpr int failedResults = 1;
+  constexpr int retryResults = failedResults + 1;
+  constexpr uint32_t channelCount = 1;
+  MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
+  cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
+  cubeb->SetInputProcessingApplyRv(CUBEB_ERROR);
+  CubebUtils::ForceSetCubebContext(cubeb->AsCubebContext());
+
+  MediaTrackGraph* graph = MediaTrackGraphImpl::GetInstance(
+      MediaTrackGraph::SYSTEM_THREAD_DRIVER, /*Window ID*/ 1,
+      CubebUtils::PreferredSampleRate(/* aShouldResistFingerprinting */ false),
+      nullptr, AbstractThread::MainThread());
+
+  const CubebUtils::AudioDeviceID device = (CubebUtils::AudioDeviceID)1;
+
+  // The listener requests the same params right after the failure, like an
+  // AudioInputProcessing whose error is cleared by new settings before the
+  // graph re-evaluates the request.
+  RefPtr<MockAudioDataListener> listener = MakeRefPtr<MockAudioDataListener>();
+  EXPECT_CALL(*listener, IsVoiceInput).WillRepeatedly(Return(true));
+  EXPECT_CALL(*listener, RequestedInputChannelCount)
+      .WillRepeatedly(Return(channelCount));
+  EXPECT_CALL(*listener, RequestedInputProcessingParams)
+      .WillRepeatedly(Return(voiceParams));
+
+  const Result<cubeb_input_processing_params, int> errorResult(
+      Err(CUBEB_ERROR));
+  const Result<cubeb_input_processing_params, int> voiceResult(voiceParams);
+  Atomic<int> numResults(0);
+  {
+    InSequence s;
+    EXPECT_CALL(*listener, NotifySetRequestedInputProcessingParams(
+                               graph, failedGeneration, voiceParams));
+    EXPECT_CALL(*listener,
+                NotifySetRequestedInputProcessingParamsResult(
+                    graph, failedGeneration, Eq(std::ref(errorResult))))
+        .WillOnce([&] {
+          // Let the retry succeed.
+          cubeb->SetInputProcessingApplyRv(CUBEB_OK);
+          ++numResults;
+        });
+    EXPECT_CALL(*listener, NotifySetRequestedInputProcessingParams(
+                               graph, retryGeneration, voiceParams));
+    EXPECT_CALL(*listener,
+                NotifySetRequestedInputProcessingParamsResult(
+                    graph, retryGeneration, Eq(std::ref(voiceResult))))
+        .WillOnce([&] { ++numResults; });
+    EXPECT_CALL(*listener, Disconnect);
+  }
+
+  RefPtr<TestDeviceInputConsumerTrack> track;
+  RefPtr<OnFallbackListener> fallbackListener;
+  DispatchFunction([&] {
+    track = TestDeviceInputConsumerTrack::Create(graph);
+    track->ConnectDeviceInput(device, listener, PRINCIPAL_HANDLE_NONE);
+    fallbackListener = new OnFallbackListener(track);
+    track->AddListener(fallbackListener);
+  });
+
+  RefPtr<SmartMockCubebStream> stream = WaitFor(cubeb->StreamInitEvent());
+  EXPECT_TRUE(IsVoiceStream(stream));
+  WaitForStreamStarted(stream);
+  WaitWhileOnFallback(stream, fallbackListener);
+  IterateUntil({stream}, [&] { return numResults >= retryResults; });
+  EXPECT_EQ(stream->InputProcessingParams(), voiceParams);
+
+  // Clean up.
+  DispatchFunction([&] {
+    track->RemoveListener(fallbackListener);
+    track->Destroy();
   });
   ProcessEventQueue();
   DispatchFunction([&] {

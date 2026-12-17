@@ -1436,8 +1436,8 @@ AudioCallbackDriver::RequestedInputProcessingParams() const {
 void AudioCallbackDriver::RequestInputProcessingParams(
     AudioInputProcessingParamsRequest aRequest) {
   MOZ_ASSERT(InIteration());
+  // The params can be the same as before, to retry them after a failure.
   MOZ_ASSERT(aRequest.mGeneration > mInputProcessingRequest.mGeneration);
-  MOZ_ASSERT(aRequest.mParams != mInputProcessingRequest.mParams);
   LOG(LogLevel::Info,
       ("AudioCallbackDriver {}, Input processing params {} (Gen {}) requested.",
        fmt::ptr(this),

@@ -342,8 +342,16 @@ DeviceInputTrack::UpdateRequestedProcessingParams(AudioInputType aStreamType) {
     params = Nothing();
   }
 
-  if (auto p = params.valueOr(CUBEB_INPUT_PROCESSING_PARAM_NONE);
-      p != mProcessingParamsRequest.mParams) {
+  auto p = params.valueOr(CUBEB_INPUT_PROCESSING_PARAM_NONE);
+  // Listeners request no params while they hold an error. If they request
+  // params again after the current request failed, e.g. because new settings
+  // cleared their error before the request was re-evaluated, retry it even if
+  // the params are the same. The platform not supporting processing is final.
+  const bool retry =
+      p != CUBEB_INPUT_PROCESSING_PARAM_NONE && mProcessingParamsResult &&
+      mProcessingParamsResult->isErr() &&
+      mProcessingParamsResult->inspectErr() != CUBEB_ERROR_NOT_SUPPORTED;
+  if (p != mProcessingParamsRequest.mParams || retry) {
     mProcessingParamsRequest.mParams = p;
     mProcessingParamsRequest.mGeneration =
         Graph()->ProcessingParamsGeneration();
