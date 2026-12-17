@@ -557,13 +557,21 @@ bool AudioInputProcessing::IsPassThrough(MediaTrackGraph* aGraph) const {
 
 bool AudioInputProcessing::IsVoiceInput(MediaTrackGraph* aGraph) const {
   aGraph->AssertOnGraphThread();
+#ifdef XP_MACOSX
+  // A voice stream on macOS is a VoiceProcessingIO unit, which processes and
+  // reclocks the input in ways we cannot fully turn off. Only use one when all
+  // of its processing is requested.
+  constexpr cubeb_input_processing_params allParams =
+      CUBEB_INPUT_PROCESSING_PARAM_ECHO_CANCELLATION |
+      CUBEB_INPUT_PROCESSING_PARAM_AUTOMATIC_GAIN_CONTROL |
+      CUBEB_INPUT_PROCESSING_PARAM_NOISE_SUPPRESSION;
+  return (RequestedInputProcessingParams(aGraph) & allParams) == allParams;
+#else
   if (mPlatformProcessingEnabled &&
       mPlatformProcessingSetError.valueOr(CUBEB_OK) !=
           CUBEB_ERROR_NOT_SUPPORTED) {
-    // A voice stream without platform echo cancellation is of no use, and on
-    // macOS it has been observed to severely lower the volume of the builtin
-    // mic. With no platform echo cancellation, process in libwebrtc on a
-    // regular stream.
+    // A voice stream without platform echo cancellation is of no use. Without
+    // it, process in libwebrtc on a regular stream.
     return RequestedInputProcessingParams(aGraph) &
            CUBEB_INPUT_PROCESSING_PARAM_ECHO_CANCELLATION;
   }
@@ -571,6 +579,7 @@ bool AudioInputProcessing::IsVoiceInput(MediaTrackGraph* aGraph) const {
   // means that all voice-processing has been disabled intentionaly. In this
   // case, consider that the device is not used for voice input.
   return !IsPassThrough(aGraph);
+#endif
 }
 
 void AudioInputProcessing::PassThroughChanged(MediaTrackGraph* aGraph) {

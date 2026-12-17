@@ -507,6 +507,15 @@ TEST(TestAudioInputProcessing, VoiceInput)
   settings.mAecOn = true;
   settings.mNoiseOn = true;
   aip->ApplySettings(graph, nullptr, settings);
+#ifdef XP_MACOSX
+  // On macOS a voice stream needs all processing.
+  EXPECT_FALSE(aip->IsVoiceInput(graph));
+#else
+  EXPECT_TRUE(aip->IsVoiceInput(graph));
+#endif
+
+  settings.mAgcOn = true;
+  aip->ApplySettings(graph, nullptr, settings);
   EXPECT_TRUE(aip->IsVoiceInput(graph));
 
   // With platform processing but no echo cancellation, a voice stream would
@@ -538,12 +547,21 @@ TEST(TestAudioInputProcessing, VoiceInput)
       graph, 2, Err(CUBEB_ERROR_NOT_SUPPORTED));
   settings.mAecOn = false;
   aip->ApplySettings(graph, nullptr, settings);
+#ifdef XP_MACOSX
+  // Except on macOS, where a voice stream needs platform processing.
+  EXPECT_FALSE(aip->IsVoiceInput(graph));
+#else
   EXPECT_TRUE(aip->IsVoiceInput(graph));
+#endif
 
   // Same without platform processing enabled.
   settings.mUsePlatformProcessing = false;
   aip->ApplySettings(graph, nullptr, settings);
+#ifdef XP_MACOSX
+  EXPECT_FALSE(aip->IsVoiceInput(graph));
+#else
   EXPECT_TRUE(aip->IsVoiceInput(graph));
+#endif
 
   // No processing wants no voice stream.
   settings.mAgcOn = false;
