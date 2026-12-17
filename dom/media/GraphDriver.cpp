@@ -638,6 +638,7 @@ void AudioCallbackDriver::Init(const nsCString& aStreamName) {
     mCubeb = handle;
     auto streamLocked = mAudioStream.Lock();
     streamLocked->own(stream);
+    mConfiguredInputProcessingParams = Some(CUBEB_INPUT_PROCESSING_PARAM_NONE);
     DebugOnly<int> rv = cubeb_stream_set_volume(streamLocked.ref(),
                                                 CubebUtils::GetVolumeScale());
     NS_WARNING_ASSERTION(

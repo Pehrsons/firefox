@@ -770,4 +770,78 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY {
 #endif
 }
 
+TEST(TestAudioCallbackDriver, InputProcessingAfterStreamError)
+MOZ_CAN_RUN_SCRIPT_BOUNDARY {
+  constexpr TrackRate rate = 44100;
+  constexpr int generation = 1;
+  constexpr cubeb_input_processing_params params =
+      CUBEB_INPUT_PROCESSING_PARAM_ECHO_CANCELLATION |
+      CUBEB_INPUT_PROCESSING_PARAM_NOISE_SUPPRESSION;
+
+  MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
+  CubebUtils::ForceSetCubebContext(cubeb->AsCubebContext());
+  cubeb->SetSupportedInputProcessingParams(params, CUBEB_OK);
+
+  auto graph = MakeRefPtr<NiceMock<MockGraphInterface>>(rate);
+  auto driver = MakeRefPtr<AudioCallbackDriver>(
+      graph, nullptr, rate, 2, 1, nullptr, nullptr, AudioInputType::Voice,
+      Some<AudioInputProcessingParamsRequest>({generation, params}));
+
+#ifdef DEBUG
+  std::atomic_bool inGraphIteration{false};
+  ON_CALL(*graph, InDriverIteration(_)).WillByDefault([&] {
+    return inGraphIteration.load() && NS_IsMainThread();
+  });
+#endif
+  size_t notifiedCount = 0;
+  const Result<cubeb_input_processing_params, int> expected = params;
+  EXPECT_CALL(*graph, NotifySetRequestedInputProcessingParamsResult(
+                          driver.get(), generation, Eq(std::ref(expected))))
+      .Times(2)
+      .WillRepeatedly([&] { ++notifiedCount; });
+
+  nsCOMPtr<nsIEventTarget> cubebOpThread =
+      CubebUtils::GetCubebOperationThread();
+  const auto runAudioDriver = [&](SmartMockCubebStream* aStream,
+                                  size_t aNotifiedCount) {
+    // Wait for the cubeb operation thread to have started the stream.
+    MOZ_ALWAYS_SUCCEEDS(SyncRunnable::DispatchToThread(
+        cubebOpThread, NS_NewRunnableFunction(__func__, [] {})));
+    {
+#ifdef DEBUG
+      AutoSetter as(inGraphIteration, true);
+#endif
+      while (driver->OnFallback()) {
+        aStream->ManualDataCallback(0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+    while (notifiedCount < aNotifiedCount) {
+      NS_ProcessNextEvent();
+    }
+    EXPECT_EQ(aStream->InputProcessingParams(), params);
+  };
+
+  graph->SetCurrentDriver(driver);
+  auto initPromise = TakeN(cubeb->StreamInitEvent(), 1);
+  driver->Start();
+  RefPtr<SmartMockCubebStream> stream;
+  std::tie(stream) = WaitFor(initPromise).unwrap()[0];
+  runAudioDriver(stream, 1);
+
+  // The error starts a fallback driver, which re-inits the audio stream.
+  initPromise = TakeN(cubeb->StreamInitEvent(), 1);
+  stream->ForceError();
+  EXPECT_EQ(stream->ManualDataCallback(0), MockCubebStream::KeepProcessing::No);
+  std::tie(stream) = WaitFor(initPromise).unwrap()[0];
+  runAudioDriver(stream, 2);
+
+  // This will block untill all events have been executed.
+  MOZ_KnownLive(driver)->Shutdown();
+
+#ifdef DEBUG
+  EXPECT_CALL(*graph, InDriverIteration(_)).WillRepeatedly(Return(false));
+#endif
+}
+
 }  // namespace mozilla
