@@ -297,7 +297,8 @@ class NonNativeInputTrack final : public DeviceInputTrack {
  private:
   ~NonNativeInputTrack() = default;
 
-  // Request aRequest from mAudioSource and notify listeners of the result.
+  // Request aRequest from mAudioSource and notify listeners of the result,
+  // unless mAudioSource has been stopped or replaced by then.
   void SetRequestedProcessingParams(
       const AudioInputProcessingParamsRequest& aRequest);
 

@@ -687,8 +687,9 @@ void NonNativeInputTrack::SetRequestedProcessingParams(
   using Promise = AudioInputSource::SetRequestedProcessingParamsPromise;
   mAudioSource->SetRequestedProcessingParams(aRequest.mParams)
       ->Then(GetMainThreadSerialEventTarget(), __func__,
-             [this, self = RefPtr(this), generation = aRequest.mGeneration](
-                 Promise::ResolveOrRejectValue&& aValue) {
+             [this, self = RefPtr(this), generation = aRequest.mGeneration,
+              sourceId =
+                  mAudioSource->mId](Promise::ResolveOrRejectValue&& aValue) {
                if (IsDestroyed()) {
                  return;
                }
@@ -700,8 +701,15 @@ void NonNativeInputTrack::SetRequestedProcessingParams(
                      return Err(aValue.RejectValue());
                    })();
                QueueControlMessageWithNoShutdown([this, self = RefPtr(this),
-                                                  generation,
+                                                  generation, sourceId,
                                                   result = std::move(result)] {
+                 if (!mAudioSource || mAudioSource->mId != sourceId) {
+                   TRACK_GRAPH_LOG(
+                       "(NonNative) Ignoring processing params result (Gen {}) "
+                       "from stopped source {}",
+                       generation, sourceId);
+                   return;
+                 }
                  NotifySetRequestedProcessingParamsResult(Graph(), generation,
                                                           result);
                  // A failure may have changed whether the listeners want voice
