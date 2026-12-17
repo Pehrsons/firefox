@@ -897,6 +897,9 @@ void MediaTrackGraphImpl::NotifyInputStopped() {
   if (!native) {
     return;
   }
+  // NativeInputTrack::NotifyInputStopped is also called while the stream keeps
+  // running, so only forget the result when the driver stops the stream.
+  native->ForgetProcessingParamsResult();
   native->NotifyInputStopped(this);
 }
 

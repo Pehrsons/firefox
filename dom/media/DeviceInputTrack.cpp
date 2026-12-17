@@ -348,6 +348,7 @@ DeviceInputTrack::UpdateRequestedProcessingParams() {
     mProcessingParamsRequest.mParams = p;
     mProcessingParamsRequest.mGeneration =
         Graph()->ProcessingParamsGeneration();
+    mProcessingParamsResult = Nothing();
 
     TRACK_GRAPH_LOG(
         "{}NativeInputTrack notifying of setting requested processing params "
@@ -389,10 +390,20 @@ void DeviceInputTrack::NotifySetRequestedProcessingParamsResult(
     MediaTrackGraph* aGraph, int aGeneration,
     const Result<cubeb_input_processing_params, int>& aResult) {
   AssertOnGraphThread();
+  if (aGeneration == mProcessingParamsRequest.mGeneration) {
+    using R = Result<cubeb_input_processing_params, int>;
+    mProcessingParamsResult = Some(
+        aResult.isOk() ? R(aResult.inspect()) : R(Err(aResult.inspectErr())));
+  }
   for (const auto& listener : mListeners) {
     listener->NotifySetRequestedInputProcessingParamsResult(mGraph, aGeneration,
                                                             aResult);
   }
+}
+
+void DeviceInputTrack::ForgetProcessingParamsResult() {
+  AssertOnGraphThreadOrNotRunning();
+  mProcessingParamsResult = Nothing();
 }
 
 void DeviceInputTrack::ReevaluateInputDevice() {
@@ -411,6 +422,18 @@ void DeviceInputTrack::AddDataListener(AudioDataListener* aListener) {
         MOZ_ASSERT(!mListeners.Contains(listener.get()),
                    "Don't add a listener twice.");
         mListeners.AppendElement(listener.get());
+        if (mProcessingParamsRequest.mGeneration == 0) {
+          // No params have been requested.
+          return;
+        }
+        listener->NotifySetRequestedInputProcessingParams(
+            mGraph, mProcessingParamsRequest.mGeneration,
+            mProcessingParamsRequest.mParams);
+        if (mProcessingParamsResult) {
+          listener->NotifySetRequestedInputProcessingParamsResult(
+              mGraph, mProcessingParamsRequest.mGeneration,
+              *mProcessingParamsResult);
+        }
       });
 }
 
@@ -598,6 +621,7 @@ void NonNativeInputTrack::StopAudio() {
   }
   mAudioSource->Stop();
   mAudioSource = nullptr;
+  ForgetProcessingParamsResult();
 #ifdef DEBUG
   mGraphThreadId = std::thread::id();
 #endif
@@ -638,6 +662,7 @@ void NonNativeInputTrack::NotifyInputStopped(uint32_t aSourceId) {
       "(NonNative) NotifyInputStopped: audio unexpectedly stopped");
   // Destory the underlying audio stream if it's stopped unexpectedly.
   mAudioSource->Stop();
+  ForgetProcessingParamsResult();
 }
 
 AudioInputSource::Id NonNativeInputTrack::GenerateSourceId() {

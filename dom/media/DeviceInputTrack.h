@@ -184,6 +184,9 @@ class DeviceInputTrack : public ProcessedMediaTrack {
   // being requested. The caller is responsible for performing the request.
   [[nodiscard]] AudioInputProcessingParamsRequest
   UpdateRequestedProcessingParams();
+  // Forget the result of the current processing params request, as the stream
+  // it applied to has ended.
+  void ForgetProcessingParamsResult();
   // Signal to listeners that the requested platform processing params is about
   // to change.
   void NotifySetRequestedProcessingParams(
@@ -225,6 +228,9 @@ class DeviceInputTrack : public ProcessedMediaTrack {
   // Only accessed on the graph thread.
   nsTArray<RefPtr<AudioDataListener>> mListeners;
   AudioInputProcessingParamsRequest mProcessingParamsRequest;
+  // The latest result for mProcessingParamsRequest, if any, to tell listeners
+  // added later.
+  Maybe<Result<cubeb_input_processing_params, int>> mProcessingParamsResult;
 };
 
 class NativeInputTrack final : public DeviceInputTrack {
