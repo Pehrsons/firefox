@@ -3831,6 +3831,114 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
 #endif
 
 TEST_WithTailDispatch(TestAudioTrackGraph,
+                      PlatformProcessingRequestFollowsStreamType) {
+  constexpr cubeb_input_processing_params voiceParams = kEchoAndNoiseParams;
+  // The driver is only told about the requests the graph makes, and each must
+  // differ from the previous one.
+  constexpr cubeb_input_processing_params newVoiceParams = kAllProcessingParams;
+  static_assert(newVoiceParams != voiceParams);
+  // Each request takes the next generation from the graph.
+  constexpr int voiceGeneration = 1;
+  constexpr int regularGeneration = voiceGeneration + 1;
+  constexpr int voiceAgainGeneration = regularGeneration + 1;
+  constexpr uint32_t channelCount = 1;
+  MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
+  cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
+  CubebUtils::ForceSetCubebContext(cubeb->AsCubebContext());
+
+  MediaTrackGraph* graph = MediaTrackGraphImpl::GetInstance(
+      MediaTrackGraph::SYSTEM_THREAD_DRIVER, /*Window ID*/ 1,
+      CubebUtils::PreferredSampleRate(/* aShouldResistFingerprinting */ false),
+      nullptr, AbstractThread::MainThread());
+
+  const CubebUtils::AudioDeviceID device = (CubebUtils::AudioDeviceID)1;
+
+  RefPtr<MockAudioDataListener> listener = MakeRefPtr<MockAudioDataListener>();
+  EXPECT_CALL(*listener, IsVoiceInput).WillRepeatedly(Return(true));
+  EXPECT_CALL(*listener, RequestedInputChannelCount)
+      .WillRepeatedly(Return(channelCount));
+  EXPECT_CALL(*listener, RequestedInputProcessingParams)
+      .WillRepeatedly(Return(voiceParams));
+
+  const Result<cubeb_input_processing_params, int> voiceResult(voiceParams);
+  const Result<cubeb_input_processing_params, int> newVoiceResult(
+      newVoiceParams);
+  Atomic<int> numProcessingParamsResults(0);
+  {
+    InSequence s;
+    EXPECT_CALL(*listener, NotifySetRequestedInputProcessingParams(
+                               graph, voiceGeneration, voiceParams));
+    EXPECT_CALL(*listener,
+                NotifySetRequestedInputProcessingParamsResult(
+                    graph, voiceGeneration, Eq(std::ref(voiceResult))))
+        .WillOnce([&] { ++numProcessingParamsResults; });
+    EXPECT_CALL(*listener, NotifySetRequestedInputProcessingParams(
+                               graph, regularGeneration,
+                               CUBEB_INPUT_PROCESSING_PARAM_NONE));
+    EXPECT_CALL(*listener, NotifySetRequestedInputProcessingParams(
+                               graph, voiceAgainGeneration, newVoiceParams));
+    EXPECT_CALL(*listener,
+                NotifySetRequestedInputProcessingParamsResult(
+                    graph, voiceAgainGeneration, Eq(std::ref(newVoiceResult))))
+        .WillOnce([&] { ++numProcessingParamsResults; });
+    EXPECT_CALL(*listener, Disconnect);
+  }
+
+  RefPtr<TestDeviceInputConsumerTrack> track;
+  RefPtr<OnFallbackListener> fallbackListener;
+  DispatchFunction([&] {
+    track = TestDeviceInputConsumerTrack::Create(graph);
+    track->ConnectDeviceInput(device, listener, PRINCIPAL_HANDLE_NONE);
+    fallbackListener = new OnFallbackListener(track);
+    track->AddListener(fallbackListener);
+  });
+
+  RefPtr<SmartMockCubebStream> stream = WaitFor(cubeb->StreamInitEvent());
+  EXPECT_TRUE(IsVoiceStream(stream));
+  WaitForStreamStarted(stream);
+  WaitWhileOnFallback(stream, fallbackListener);
+  IterateUntil({stream}, [&] { return numProcessingParamsResults >= 1; });
+
+  // The request follows the stream type it is made for, even if the listeners
+  // want a voice stream. The graph requests params anew for its voice stream.
+  RefPtr<NativeInputTrack> native = graph->GetNativeInputTrackMainThread();
+  ASSERT_TRUE(native);
+  DispatchFunction([&] {
+    native->QueueControlMessageWithNoShutdown([&] {
+      EXPECT_TRUE(native->HasVoiceInput());
+      AudioInputProcessingParamsRequest request =
+          native->UpdateRequestedProcessingParams(AudioInputType::Unknown);
+      EXPECT_EQ(request.mGeneration, regularGeneration);
+      EXPECT_EQ(request.mParams, CUBEB_INPUT_PROCESSING_PARAM_NONE);
+      EXPECT_CALL(*listener, RequestedInputProcessingParams)
+          .WillRepeatedly(Return(newVoiceParams));
+    });
+  });
+  IterateUntil({stream}, [&] { return numProcessingParamsResults >= 2; });
+  EXPECT_TRUE(IsVoiceStream(stream));
+  EXPECT_EQ(stream->InputProcessingParams(), newVoiceParams);
+  native = nullptr;
+
+  // Clean up.
+  DispatchFunction([&] {
+    track->RemoveListener(fallbackListener);
+    track->Destroy();
+  });
+  ProcessEventQueue();
+  DispatchFunction([&] {
+    EXPECT_EQ(stream->ManualDataCallback(0),
+              MockCubebStream::KeepProcessing::No);
+  });
+  RefPtr<SmartMockCubebStream> destroyedStream =
+      WaitFor(cubeb->StreamDestroyEvent());
+  EXPECT_EQ(destroyedStream.get(), stream.get());
+  {
+    NativeInputTrack* native = graph->GetNativeInputTrackMainThread();
+    ASSERT_TRUE(!native);
+  }
+}
+
+TEST_WithTailDispatch(TestAudioTrackGraph,
                       PlatformProcessingNonNativeToNativeSwitch) {
   constexpr cubeb_input_processing_params allParams =
       CUBEB_INPUT_PROCESSING_PARAM_ECHO_CANCELLATION |

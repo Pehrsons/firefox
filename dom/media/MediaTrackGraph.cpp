@@ -442,8 +442,8 @@ void MediaTrackGraphImpl::CheckDriver() {
   uint32_t inputChannelCount = AudioInputChannelCount(inputDevice);
   AudioInputType inputPreference = AudioInputDevicePreference(inputDevice);
   Maybe<AudioInputProcessingParamsRequest> processingRequest =
-      ToMaybeRef(native).map([](auto& native) {
-        return native.UpdateRequestedProcessingParams();
+      ToMaybeRef(native).map([&](auto& native) {
+        return native.UpdateRequestedProcessingParams(inputPreference);
       });
 
   uint32_t primaryOutputChannelCount = PrimaryOutputChannelCount();

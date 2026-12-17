@@ -178,12 +178,14 @@ class DeviceInputTrack : public ProcessedMediaTrack {
   // are preferred and all listeners (on macOS) or any listener (elsewhere) want
   // voice input.
   bool HasVoiceInput() const;
-  // Query for the aggregated form of processing params from all consumers, or
-  // no params if not HasVoiceInput(). If different from the previous call, the
-  // generation is updated and listeners notified that new processing params are
-  // being requested. The caller is responsible for performing the request.
+  // Query for the aggregated form of processing params from all consumers, for
+  // a stream of type aStreamType. Platform processing applies to voice streams
+  // only, so no params are requested for other types. If different from the
+  // previous call, the generation is updated and listeners notified that new
+  // processing params are being requested. The caller is responsible for
+  // performing the request.
   [[nodiscard]] AudioInputProcessingParamsRequest
-  UpdateRequestedProcessingParams();
+  UpdateRequestedProcessingParams(AudioInputType aStreamType);
   // Forget the result of the current processing params request, as the stream
   // it applied to has ended.
   void ForgetProcessingParamsResult();

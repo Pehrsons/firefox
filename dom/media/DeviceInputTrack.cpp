@@ -328,7 +328,7 @@ bool DeviceInputTrack::HasVoiceInput() const {
 }
 
 AudioInputProcessingParamsRequest
-DeviceInputTrack::UpdateRequestedProcessingParams() {
+DeviceInputTrack::UpdateRequestedProcessingParams(AudioInputType aStreamType) {
   AssertOnGraphThreadOrNotRunning();
   Maybe<cubeb_input_processing_params> params;
   for (const auto& listener : mListeners) {
@@ -338,8 +338,7 @@ DeviceInputTrack::UpdateRequestedProcessingParams() {
       params = Some(listener->RequestedInputProcessingParams(mGraph));
     }
   }
-  if (!HasVoiceInput()) {
-    // Platform processing applies to voice streams only.
+  if (aStreamType != AudioInputType::Voice) {
     params = Nothing();
   }
 
@@ -602,7 +601,7 @@ void NonNativeInputTrack::StartAudio(
 #endif
   mAudioSource = std::move(aAudioInputSource);
   mAudioSource->Init();
-  auto request = UpdateRequestedProcessingParams();
+  auto request = UpdateRequestedProcessingParams(DevicePreference());
   mRequestedProcessingParamsGeneration = request.mGeneration;
   // A new source has no params applied, which listeners already assume for a
   // NONE request.
@@ -673,7 +672,7 @@ AudioInputSource::Id NonNativeInputTrack::GenerateSourceId() {
 void NonNativeInputTrack::ReevaluateProcessingParams() {
   AssertOnGraphThread();
   MOZ_ASSERT(mAudioSource);
-  auto request = UpdateRequestedProcessingParams();
+  auto request = UpdateRequestedProcessingParams(DevicePreference());
   if (mRequestedProcessingParamsGeneration == request.mGeneration) {
     return;
   }
