@@ -773,7 +773,12 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY {
 TEST(TestAudioCallbackDriver, InputProcessingAfterStreamError)
 MOZ_CAN_RUN_SCRIPT_BOUNDARY {
   constexpr TrackRate rate = 44100;
+  constexpr uint32_t outputChannels = 2;
+  constexpr uint32_t inputChannels = 1;
   constexpr int generation = 1;
+  // The request is applied, and its result notified, once per stream.
+  constexpr size_t firstStreamResults = 1;
+  constexpr size_t reinitStreamResults = firstStreamResults + 1;
   constexpr cubeb_input_processing_params params =
       CUBEB_INPUT_PROCESSING_PARAM_ECHO_CANCELLATION |
       CUBEB_INPUT_PROCESSING_PARAM_NOISE_SUPPRESSION;
@@ -784,7 +789,8 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY {
 
   auto graph = MakeRefPtr<NiceMock<MockGraphInterface>>(rate);
   auto driver = MakeRefPtr<AudioCallbackDriver>(
-      graph, nullptr, rate, 2, 1, nullptr, nullptr, AudioInputType::Voice,
+      graph, nullptr, rate, outputChannels, inputChannels, nullptr, nullptr,
+      AudioInputType::Voice,
       Some<AudioInputProcessingParamsRequest>({generation, params}));
 
 #ifdef DEBUG
@@ -797,7 +803,7 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY {
   const Result<cubeb_input_processing_params, int> expected = params;
   EXPECT_CALL(*graph, NotifySetRequestedInputProcessingParamsResult(
                           driver.get(), generation, Eq(std::ref(expected))))
-      .Times(2)
+      .Times(reinitStreamResults)
       .WillRepeatedly([&] { ++notifiedCount; });
 
   nsCOMPtr<nsIEventTarget> cubebOpThread =
@@ -827,14 +833,14 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY {
   driver->Start();
   RefPtr<SmartMockCubebStream> stream;
   std::tie(stream) = WaitFor(initPromise).unwrap()[0];
-  runAudioDriver(stream, 1);
+  runAudioDriver(stream, firstStreamResults);
 
   // The error starts a fallback driver, which re-inits the audio stream.
   initPromise = TakeN(cubeb->StreamInitEvent(), 1);
   stream->ForceError();
   EXPECT_EQ(stream->ManualDataCallback(0), MockCubebStream::KeepProcessing::No);
   std::tie(stream) = WaitFor(initPromise).unwrap()[0];
-  runAudioDriver(stream, 2);
+  runAudioDriver(stream, reinitStreamResults);
 
   // This will block untill all events have been executed.
   MOZ_KnownLive(driver)->Shutdown();

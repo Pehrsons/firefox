@@ -497,6 +497,9 @@ TEST(TestAudioInputProcessing, VoiceInput)
 {
   const TrackRate rate = 44100;
   const uint32_t channels = 1;
+  // Each request to the platform takes a new generation.
+  constexpr int failedGeneration = 1;
+  constexpr int unsupportedGeneration = failedGeneration + 1;
   auto graph = MakeRefPtr<NiceMock<MockGraph>>(rate);
   graph->Init(channels);
 
@@ -535,8 +538,8 @@ TEST(TestAudioInputProcessing, VoiceInput)
   aip->ApplySettings(graph, nullptr, settings);
   EXPECT_TRUE(aip->IsVoiceInput(graph));
   aip->NotifySetRequestedInputProcessingParams(
-      graph, 1, aip->RequestedInputProcessingParams(graph));
-  aip->NotifySetRequestedInputProcessingParamsResult(graph, 1,
+      graph, failedGeneration, aip->RequestedInputProcessingParams(graph));
+  aip->NotifySetRequestedInputProcessingParamsResult(graph, failedGeneration,
                                                      Err(CUBEB_ERROR));
 #ifdef XP_MACOSX
   // On macOS on a regular stream.
@@ -551,9 +554,9 @@ TEST(TestAudioInputProcessing, VoiceInput)
 
   // Without platform processing support any processing wants a voice stream.
   aip->NotifySetRequestedInputProcessingParams(
-      graph, 2, aip->RequestedInputProcessingParams(graph));
+      graph, unsupportedGeneration, aip->RequestedInputProcessingParams(graph));
   aip->NotifySetRequestedInputProcessingParamsResult(
-      graph, 2, Err(CUBEB_ERROR_NOT_SUPPORTED));
+      graph, unsupportedGeneration, Err(CUBEB_ERROR_NOT_SUPPORTED));
   settings.mAecOn = false;
   aip->ApplySettings(graph, nullptr, settings);
 #ifdef XP_MACOSX

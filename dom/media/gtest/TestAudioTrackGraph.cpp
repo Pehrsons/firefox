@@ -3645,6 +3645,14 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessing) {
 #ifdef XP_MACOSX
 TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
   constexpr cubeb_input_processing_params voiceParams = kEchoAndNoiseParams;
+  // Each request takes the next generation from the graph.
+  constexpr int voiceGeneration = 1;
+  constexpr int regularGeneration = voiceGeneration + 1;
+  constexpr int voiceAgainGeneration = regularGeneration + 1;
+  // Only a voice stream gets a result for its request.
+  constexpr int voiceResults = 1;
+  constexpr int voiceAgainResults = voiceResults + 1;
+  constexpr uint32_t channelCount = 1;
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
   cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
   CubebUtils::ForceSetCubebContext(cubeb->AsCubebContext());
@@ -3660,7 +3668,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
       MakeRefPtr<MockAudioDataListener>();
   EXPECT_CALL(*voiceListener, IsVoiceInput).WillRepeatedly(Return(true));
   EXPECT_CALL(*voiceListener, RequestedInputChannelCount)
-      .WillRepeatedly(Return(1));
+      .WillRepeatedly(Return(channelCount));
   EXPECT_CALL(*voiceListener, RequestedInputProcessingParams)
       .WillRepeatedly(Return(voiceParams));
   EXPECT_CALL(*voiceListener, Disconnect);
@@ -3669,7 +3677,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
       MakeRefPtr<MockAudioDataListener>();
   EXPECT_CALL(*rawListener, IsVoiceInput).WillRepeatedly(Return(false));
   EXPECT_CALL(*rawListener, RequestedInputChannelCount)
-      .WillRepeatedly(Return(1));
+      .WillRepeatedly(Return(channelCount));
   EXPECT_CALL(*rawListener, RequestedInputProcessingParams)
       .WillRepeatedly(Return(CUBEB_INPUT_PROCESSING_PARAM_NONE));
   EXPECT_CALL(*rawListener, Disconnect);
@@ -3679,32 +3687,36 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
   {
     InSequence s;
     // On first driver start, with a voice stream.
+    EXPECT_CALL(*voiceListener, NotifySetRequestedInputProcessingParams(
+                                    graph, voiceGeneration, voiceParams));
     EXPECT_CALL(*voiceListener,
-                NotifySetRequestedInputProcessingParams(graph, 1, voiceParams));
-    EXPECT_CALL(*voiceListener, NotifySetRequestedInputProcessingParamsResult(
-                                    graph, 1, Eq(std::ref(voiceResult))))
+                NotifySetRequestedInputProcessingParamsResult(
+                    graph, voiceGeneration, Eq(std::ref(voiceResult))))
         .WillOnce([&] { ++numProcessingParamsResults; });
     // After the raw listener is added. No platform processing is requested and
     // the new stream is not a voice stream, so no result is expected.
-    EXPECT_CALL(*voiceListener,
-                NotifySetRequestedInputProcessingParams(
-                    graph, 2, CUBEB_INPUT_PROCESSING_PARAM_NONE));
+    EXPECT_CALL(*voiceListener, NotifySetRequestedInputProcessingParams(
+                                    graph, regularGeneration,
+                                    CUBEB_INPUT_PROCESSING_PARAM_NONE));
     // After the raw listener is removed, with a voice stream again.
+    EXPECT_CALL(*voiceListener, NotifySetRequestedInputProcessingParams(
+                                    graph, voiceAgainGeneration, voiceParams));
     EXPECT_CALL(*voiceListener,
-                NotifySetRequestedInputProcessingParams(graph, 3, voiceParams));
-    EXPECT_CALL(*voiceListener, NotifySetRequestedInputProcessingParamsResult(
-                                    graph, 3, Eq(std::ref(voiceResult))))
+                NotifySetRequestedInputProcessingParamsResult(
+                    graph, voiceAgainGeneration, Eq(std::ref(voiceResult))))
         .WillOnce([&] { ++numProcessingParamsResults; });
   }
   {
     InSequence s;
     // When added, about the current request and its result.
-    EXPECT_CALL(*rawListener,
-                NotifySetRequestedInputProcessingParams(graph, 1, voiceParams));
-    EXPECT_CALL(*rawListener, NotifySetRequestedInputProcessingParamsResult(
-                                  graph, 1, Eq(std::ref(voiceResult))));
     EXPECT_CALL(*rawListener, NotifySetRequestedInputProcessingParams(
-                                  graph, 2, CUBEB_INPUT_PROCESSING_PARAM_NONE));
+                                  graph, voiceGeneration, voiceParams));
+    EXPECT_CALL(*rawListener,
+                NotifySetRequestedInputProcessingParamsResult(
+                    graph, voiceGeneration, Eq(std::ref(voiceResult))));
+    EXPECT_CALL(*rawListener, NotifySetRequestedInputProcessingParams(
+                                  graph, regularGeneration,
+                                  CUBEB_INPUT_PROCESSING_PARAM_NONE));
   }
 
   RefPtr<TestDeviceInputConsumerTrack> voiceTrack;
@@ -3741,7 +3753,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
   };
 
   waitForStarted();
-  waitForResult(1);
+  waitForResult(voiceResults);
 
   // Add a listener that does not want voice input to the same device. Any
   // voice processing in the platform would apply to it too, so the device is
@@ -3762,7 +3774,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
   });
   waitForSwitch();
   EXPECT_TRUE(IsVoiceStream(stream));
-  waitForResult(2);
+  waitForResult(voiceAgainResults);
 
   // Clean up.
   DispatchFunction([&] {
@@ -3785,6 +3797,15 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
 #else
 TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
   constexpr cubeb_input_processing_params voiceParams = kEchoAndNoiseParams;
+  // Each request takes the next generation from the graph.
+  constexpr int voiceGeneration = 1;
+  constexpr int mixedGeneration = voiceGeneration + 1;
+  constexpr int voiceAgainGeneration = mixedGeneration + 1;
+  // The stream stays a voice stream, so each request gets a result.
+  constexpr int voiceResults = 1;
+  constexpr int mixedResults = voiceResults + 1;
+  constexpr int voiceAgainResults = mixedResults + 1;
+  constexpr uint32_t channelCount = 1;
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
   cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
   CubebUtils::ForceSetCubebContext(cubeb->AsCubebContext());
@@ -3800,7 +3821,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
       MakeRefPtr<MockAudioDataListener>();
   EXPECT_CALL(*voiceListener, IsVoiceInput).WillRepeatedly(Return(true));
   EXPECT_CALL(*voiceListener, RequestedInputChannelCount)
-      .WillRepeatedly(Return(1));
+      .WillRepeatedly(Return(channelCount));
   EXPECT_CALL(*voiceListener, RequestedInputProcessingParams)
       .WillRepeatedly(Return(voiceParams));
   EXPECT_CALL(*voiceListener, Disconnect);
@@ -3809,7 +3830,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
       MakeRefPtr<MockAudioDataListener>();
   EXPECT_CALL(*rawListener, IsVoiceInput).WillRepeatedly(Return(false));
   EXPECT_CALL(*rawListener, RequestedInputChannelCount)
-      .WillRepeatedly(Return(1));
+      .WillRepeatedly(Return(channelCount));
   EXPECT_CALL(*rawListener, RequestedInputProcessingParams)
       .WillRepeatedly(Return(CUBEB_INPUT_PROCESSING_PARAM_NONE));
   EXPECT_CALL(*rawListener, Disconnect);
@@ -3821,28 +3842,33 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
   {
     InSequence s;
     // On first driver start, with a voice stream.
+    EXPECT_CALL(*voiceListener, NotifySetRequestedInputProcessingParams(
+                                    graph, voiceGeneration, voiceParams));
     EXPECT_CALL(*voiceListener,
-                NotifySetRequestedInputProcessingParams(graph, 1, voiceParams));
-    EXPECT_CALL(*voiceListener, NotifySetRequestedInputProcessingParamsResult(
-                                    graph, 1, Eq(std::ref(voiceResult))))
+                NotifySetRequestedInputProcessingParamsResult(
+                    graph, voiceGeneration, Eq(std::ref(voiceResult))))
         .WillOnce([&] { ++numProcessingParamsResults; });
     // After the raw listener is added. The stream stays a voice stream, with
     // the platform processing that both listeners request, i.e. none.
     EXPECT_CALL(*voiceListener,
                 NotifySetRequestedInputProcessingParams(
-                    graph, 2, CUBEB_INPUT_PROCESSING_PARAM_NONE));
-    EXPECT_CALL(*voiceListener, NotifySetRequestedInputProcessingParamsResult(
-                                    graph, 2, Eq(std::ref(noneResult))))
+                    graph, mixedGeneration, CUBEB_INPUT_PROCESSING_PARAM_NONE));
+    EXPECT_CALL(*voiceListener,
+                NotifySetRequestedInputProcessingParamsResult(
+                    graph, mixedGeneration, Eq(std::ref(noneResult))))
         .WillOnce([&] { ++numProcessingParamsResults; });
     // After the raw listener is removed.
+    EXPECT_CALL(*voiceListener, NotifySetRequestedInputProcessingParams(
+                                    graph, voiceAgainGeneration, voiceParams));
     EXPECT_CALL(*voiceListener,
-                NotifySetRequestedInputProcessingParams(graph, 3, voiceParams));
-    EXPECT_CALL(*voiceListener, NotifySetRequestedInputProcessingParamsResult(
-                                    graph, 3, Eq(std::ref(voiceResult))))
+                NotifySetRequestedInputProcessingParamsResult(
+                    graph, voiceAgainGeneration, Eq(std::ref(voiceResult))))
         .WillOnce([&] { ++numProcessingParamsResults; });
   }
   {
     InSequence s;
+    <<<<<<<<<<<<<<< conflict 1 of 5
++++++++++++++++ mtskzuyx 1f9d9ff4 "WIP: Bug 1896938 - Test late listeners while a processing params result is pending, and after a failure." (rebase destination)
     <<<<<<<<<<< conflict 1 of 1
 %%%%%%%%%%% diff from: qlwvytku f2b61f83 "WIP: Bug 1896938 - Allow running a MockCubebStream data callback without input." (rebased revision)
 \\\\\\\\\\\        to: qlwvytku 4422e88b "WIP: Bug 1896938 - Allow running a MockCubebStream data callback without input." (rebase destination)
@@ -3860,13 +3886,59 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
                    EXPECT_CALL(*rawListener,
                                NotifySetRequestedInputProcessingParams(
                                    graph, 1, voiceParams));
-    EXPECT_CALL(*rawListener, NotifySetRequestedInputProcessingParamsResult(
-                                  graph, 1, Eq(std::ref(voiceResult))));
-    EXPECT_CALL(*rawListener, NotifySetRequestedInputProcessingParams(
-                                  graph, 2, CUBEB_INPUT_PROCESSING_PARAM_NONE));
-    >>>>>>>>>>> conflict 1 of 1 ends EXPECT_CALL(
-                    *rawListener, NotifySetRequestedInputProcessingParamsResult(
-                                      graph, 2, Eq(std::ref(noneResult))));
+    %%%%%%%%%%%%%%% diff from: mtskzuyx 3525f313 "WIP: Bug 1896938 - Test late listeners while a processing params result is pending, and after a failure." (rebased revision)
+\\\\\\\\\\\\\\\        to: pmtwzvwr ae19f47f "WIP: Bug 1896938 - Name the values in the platform processing gtests." (rebased revision)
+     // When added, about the current request and its result.
+     EXPECT_CALL(*rawListener,
+-                NotifySetRequestedInputProcessingParams(graph, 1, voiceParams));
++                NotifySetRequestedInputProcessingParams(graph, voiceGeneration, voiceParams));
+>>>>>>>>>>>>>>>
+    conflict 1 of 5 ends EXPECT_CALL(
+        *rawListener,
+        NotifySetRequestedInputProcessingParamsResult(
+            < < < < < < < < < < < < < < <
+                conflict 2 of 5 ++ ++ ++ ++ ++ ++ ++ +mtskzuyx 1f9d9ff4 "WIP: "
+                                                                        "Bug "
+                                                                        "189693"
+                                                                        "8 - "
+                                                                        "Test "
+                                                                        "late "
+                                                                        "listen"
+                                                                        "ers "
+                                                                        "while "
+                                                                        "a "
+                                                                        "proces"
+                                                                        "sing "
+                                                                        "params"
+                                                                        " resul"
+                                                                        "t is "
+                                                                        "pendin"
+                                                                        "g, "
+                                                                        "and "
+                                                                        "after "
+                                                                        "a "
+                                                                        "failur"
+                                                                        "e."(
+                                                                            rebase
+                                                                                destination)
+                                                                            graph,
+            1, Eq(std::ref(voiceResult))));
+EXPECT_CALL(*rawListener, NotifySetRequestedInputProcessingParams(
+                              graph, 2, CUBEB_INPUT_PROCESSING_PARAM_NONE));
+>>>>>>>>>>> conflict 1 of 1 ends EXPECT_CALL(
+                *rawListener, NotifySetRequestedInputProcessingParamsResult(
+                                  graph, 2, Eq(std::ref(noneResult))));
+%%%%%%%%%%%%%%% diff from: mtskzuyx 3525f313 "WIP: Bug 1896938 - Test late listeners while a processing params result is pending, and after a failure." (rebased revision)
+\\\\\\\\\\\\\\\        to: pmtwzvwr ae19f47f "WIP: Bug 1896938 - Name the values in the platform processing gtests." (rebased revision)
+-                                  graph, 1, Eq(std::ref(voiceResult))));
++                                  graph, voiceGeneration, Eq(std::ref(voiceResult))));
+EXPECT_CALL(*rawListener, NotifySetRequestedInputProcessingParams(
+                              -graph, 2, CUBEB_INPUT_PROCESSING_PARAM_NONE));
++                    graph, mixedGeneration, CUBEB_INPUT_PROCESSING_PARAM_NONE));
+EXPECT_CALL(*rawListener, NotifySetRequestedInputProcessingParamsResult(
+                              -graph, 2, Eq(std::ref(noneResult))));
++                                  graph, mixedGeneration, Eq(std::ref(noneResult))));
+>>>>>>>>>>>>>>> conflict 2 of 5 ends
   }
 
   RefPtr<TestDeviceInputConsumerTrack> voiceTrack;
@@ -3916,8 +3988,19 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
                    [&] { return numProcessingParamsResults >= aNumResult; });
     };
 
-    waitForResult(1);
+    <<<<<<<<<<<<<<< conflict 3 of 5
+%%%%%%%%%%%%%%% diff from: mtskzuyx 3525f313 "WIP: Bug 1896938 - Test late listeners while a processing params result is pending, and after a failure." (rebased revision)
+\\\\\\\\\\\\\\\        to: mtskzuyx 1f9d9ff4 "WIP: Bug 1896938 - Test late listeners while a processing params result is pending, and after a failure." (rebase destination)
+-  waitForResult(1);
+    +waitForResult(1);
+    ++ ++ ++ ++ ++ ++ ++ +pmtwzvwr ae19f47f
+                         "WIP: Bug 1896938 - Name the values in the platform "
+                         "processing gtests."(rebased revision)waitForResult(
+                             voiceResults);
+    >>>>>>>>>>>>>>> conflict 3 of 5 ends
 
+<<<<<<<<<<<<<<< conflict 4 of 5
++++++++++++++++ mtskzuyx 1f9d9ff4 "WIP: Bug 1896938 - Test late listeners while a processing params result is pending, and after a failure." (rebase destination)
     // Add a listener that does not want voice input to the same device. Outside
     // macOS the device stays a voice stream as long as any listener wants one.
     RefPtr<TestDeviceInputConsumerTrack> rawTrack;
@@ -3926,7 +4009,21 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
       rawTrack->ConnectDeviceInput(device, rawListener, PRINCIPAL_HANDLE_NONE);
     });
     waitForResult(2);
+    %%%%%%%%%%%%%%% diff from: mtskzuyx 3525f313 "WIP: Bug 1896938 - Test late listeners while a processing params result is pending, and after a failure." (rebased revision)
+\\\\\\\\\\\\\\\        to: pmtwzvwr ae19f47f "WIP: Bug 1896938 - Name the values in the platform processing gtests." (rebased revision)
+   // Add a listener that does not want voice input to the same device. Outside
+   // macOS the device stays a voice stream as long as any listener wants one.
+   RefPtr<TestDeviceInputConsumerTrack> rawTrack;
+    DispatchFunction([&] {
+      rawTrack = TestDeviceInputConsumerTrack::Create(graph);
+      rawTrack->ConnectDeviceInput(device, rawListener, PRINCIPAL_HANDLE_NONE);
+    });
+    -waitForResult(2);
+    +waitForResult(mixedResults);
+    >>>>>>>>>>>>>>> conflict 4 of 5 ends
 
+<<<<<<<<<<<<<<< conflict 5 of 5
++++++++++++++++ mtskzuyx 1f9d9ff4 "WIP: Bug 1896938 - Test late listeners while a processing params result is pending, and after a failure." (rebase destination)
     // Remove the raw listener. The voice listener's platform processing is
     // requested again.
     DispatchFunction([&] {
@@ -3935,12 +4032,24 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingMixedVoiceInput) {
     });
     waitForResult(3);
     EXPECT_TRUE(IsVoiceStream(stream));
+    %%%%%%%%%%%%%%% diff from: mtskzuyx 3525f313 "WIP: Bug 1896938 - Test late listeners while a processing params result is pending, and after a failure." (rebased revision)
+\\\\\\\\\\\\\\\        to: pmtwzvwr ae19f47f "WIP: Bug 1896938 - Name the values in the platform processing gtests." (rebased revision)
+   // Remove the raw listener. The voice listener's platform processing is
+   // requested again.
+   DispatchFunction([&] {
+     rawTrack->DisconnectDeviceInput();
+     rawTrack->Destroy();
+   });
+    -waitForResult(3);
+    +waitForResult(voiceAgainResults);
+    EXPECT_TRUE(IsVoiceStream(stream));
+    >>>>>>>>>>>>>>> conflict 5 of 5 ends
 
-    // Clean up.
-    DispatchFunction([&] {
-      voiceTrack->RemoveListener(fallbackListener);
-      voiceTrack->Destroy();
-    });
+                        // Clean up.
+                        DispatchFunction([&] {
+                          voiceTrack->RemoveListener(fallbackListener);
+                          voiceTrack->Destroy();
+                        });
     ProcessEventQueue();
     DispatchFunction([&] {
       EXPECT_EQ(stream->ManualDataCallback(0),
@@ -3967,6 +4076,9 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   constexpr int voiceGeneration = 1;
   constexpr int regularGeneration = voiceGeneration + 1;
   constexpr int voiceAgainGeneration = regularGeneration + 1;
+  // Only requests for the voice stream get results.
+  constexpr int voiceResults = 1;
+  constexpr int voiceAgainResults = voiceResults + 1;
   constexpr uint32_t channelCount = 1;
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
   cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
@@ -4023,7 +4135,8 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   EXPECT_TRUE(IsVoiceStream(stream));
   WaitForStreamStarted(stream);
   WaitWhileOnFallback(stream, fallbackListener);
-  IterateUntil({stream}, [&] { return numProcessingParamsResults >= 1; });
+  IterateUntil({stream},
+               [&] { return numProcessingParamsResults >= voiceResults; });
 
   // The request follows the stream type it is made for, even if the listeners
   // want a voice stream. The graph requests params anew for its voice stream.
@@ -4040,7 +4153,8 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
           .WillRepeatedly(Return(newVoiceParams));
     });
   });
-  IterateUntil({stream}, [&] { return numProcessingParamsResults >= 2; });
+  IterateUntil({stream},
+               [&] { return numProcessingParamsResults >= voiceAgainResults; });
   EXPECT_TRUE(IsVoiceStream(stream));
   EXPECT_EQ(stream->InputProcessingParams(), newVoiceParams);
   native = nullptr;
@@ -4328,6 +4442,10 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingNonNativeRestart) {
   // non-native request takes a generation from the graph.
   constexpr int nativeGeneration = 0;
   constexpr int nonNativeGeneration = 1;
+  // Each stream gets a result for its request.
+  constexpr int nativeResults = 1;
+  constexpr int nonNativeResults = nativeResults + 1;
+  constexpr int restartedResults = nonNativeResults + 1;
   constexpr uint32_t channelCount = 1;
   constexpr uint32_t newChannelCount = 2;
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
@@ -4417,7 +4535,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingNonNativeRestart) {
 
   WaitForStreamStarted(nativeStream);
   WaitWhileOnFallback(nativeStream, fallbackListener);
-  waitForResult(1);
+  waitForResult(nativeResults);
 
   RefPtr<TestDeviceInputConsumerTrack> nonNativeTrack;
   DispatchFunction([&] {
@@ -4428,7 +4546,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingNonNativeRestart) {
   waitForNonNativeInit();
   // The params are set before the source starts the stream.
   EXPECT_EQ(nonNativeStream->InputProcessingParams(), voiceParams);
-  waitForResult(2);
+  waitForResult(nonNativeResults);
 
   // Restart the non-native source for a new channel count. The request and
   // its generation are unchanged.
@@ -4443,7 +4561,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingNonNativeRestart) {
   waitForNonNativeInit();
   EXPECT_EQ(nonNativeStream->InputChannels(), newChannelCount);
   ASSERT_EQ(nonNativeStream->InputProcessingParams(), voiceParams);
-  waitForResult(3);
+  waitForResult(restartedResults);
 
   // Clean up.
   nsTArray<RefPtr<SmartMockCubebStream>> destroyedStreams;
@@ -4481,6 +4599,9 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   constexpr int voiceGeneration = 1;
   constexpr int prefOffGeneration = voiceGeneration + 1;
   constexpr int prefRestoredGeneration = prefOffGeneration + 1;
+  // Only a voice stream gets a result for its request.
+  constexpr int voiceResults = 1;
+  constexpr int prefRestoredResults = voiceResults + 1;
   constexpr uint32_t channelCount = 1;
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
   cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
@@ -4585,7 +4706,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   });
   waitForNonNativeInit();
   EXPECT_TRUE(IsVoiceStream(nonNativeStream));
-  waitForResult(1);
+  waitForResult(voiceResults);
 
   {
     // Without the pref there is no voice stream, and no platform processing.
@@ -4603,7 +4724,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   waitForNonNativeInit();
   EXPECT_TRUE(IsVoiceStream(nonNativeStream));
   EXPECT_EQ(nonNativeStream->InputProcessingParams(), voiceParams);
-  waitForResult(2);
+  waitForResult(prefRestoredResults);
 
   // Clean up.
   nsTArray<RefPtr<SmartMockCubebStream>> destroyedStreams;
@@ -4922,6 +5043,10 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingLateListener) {
   // The first request that is not NONE takes the first generation from the
   // graph.
   constexpr int generation = 1;
+  // The first listener gets a result for the request, and the late listener
+  // the same result when added.
+  constexpr int firstListenerResults = 1;
+  constexpr int lateListenerResults = firstListenerResults + 1;
   constexpr uint32_t channelCount = 1;
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
   cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
@@ -4975,7 +5100,9 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingLateListener) {
   RefPtr<SmartMockCubebStream> stream = WaitFor(cubeb->StreamInitEvent());
   WaitForStreamStarted(stream);
   WaitWhileOnFallback(stream, fallbackListener);
-  IterateUntil({stream}, [&] { return numProcessingParamsResults >= 1; });
+  IterateUntil({stream}, [&] {
+    return numProcessingParamsResults >= firstListenerResults;
+  });
 
   // Add a listener with the same request. Neither the aggregated request nor
   // the stream changes, so only the current request and its result can tell
@@ -4986,7 +5113,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingLateListener) {
     lateTrack->ConnectDeviceInput(device, lateListener, PRINCIPAL_HANDLE_NONE);
   });
   IterateUntil({stream}, [&] { return bool(lateListenerQueried); });
-  EXPECT_EQ(numProcessingParamsResults, 2);
+  EXPECT_EQ(numProcessingParamsResults, lateListenerResults);
 
   // Clean up.
   DispatchFunction([&] {
@@ -5016,6 +5143,13 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   // Each request takes the next generation from the graph.
   constexpr int firstGeneration = 1;
   constexpr int secondGeneration = firstGeneration + 1;
+  // The first listener gets each request, and a result for each.
+  constexpr int firstRequests = 1;
+  constexpr int secondRequests = firstRequests + 1;
+  constexpr int firstResults = 1;
+  constexpr int secondResults = firstResults + 1;
+  // The late listener gets only the result of the second request.
+  constexpr int lateResults = 1;
   constexpr uint32_t channelCount = 1;
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
   cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
@@ -5095,22 +5229,23 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   RefPtr<SmartMockCubebStream> stream = WaitFor(cubeb->StreamInitEvent());
   WaitForStreamStarted(stream);
   WaitWhileOnFallback(stream, fallbackListener);
-  IterateUntil({stream}, [&] { return numFirstResults >= 1; });
+  IterateUntil({stream}, [&] { return numFirstResults >= firstResults; });
 
   // Request new params, and add a listener before the result can be known, as
   // the result needs a task after this one to reach the graph.
   RefPtr<TestDeviceInputConsumerTrack> lateTrack;
   DispatchFunction([&] {
     requestedParams = secondParams;
-    while (numFirstRequests < 2) {
+    while (numFirstRequests < secondRequests) {
       EXPECT_EQ(stream->ManualDataCallback(0),
                 MockCubebStream::KeepProcessing::Yes);
     }
     lateTrack = TestDeviceInputConsumerTrack::Create(graph);
     lateTrack->ConnectDeviceInput(device, lateListener, PRINCIPAL_HANDLE_NONE);
   });
-  IterateUntil({stream},
-               [&] { return numFirstResults >= 2 && numLateResults >= 1; });
+  IterateUntil({stream}, [&] {
+    return numFirstResults >= secondResults && numLateResults >= lateResults;
+  });
 
   // Clean up.
   DispatchFunction([&] {
@@ -5138,6 +5273,10 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   // The first request that is not NONE takes the first generation from the
   // graph.
   constexpr int generation = 1;
+  // The first listener gets the failure of the request, and the late listener
+  // the same failure when added.
+  constexpr int firstListenerResults = 1;
+  constexpr int lateListenerResults = firstListenerResults + 1;
   constexpr uint32_t channelCount = 1;
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
   cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
@@ -5188,14 +5327,14 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   RefPtr<SmartMockCubebStream> stream = WaitFor(cubeb->StreamInitEvent());
   WaitForStreamStarted(stream);
   WaitWhileOnFallback(stream, fallbackListener);
-  IterateUntil({stream}, [&] { return numResults >= 1; });
+  IterateUntil({stream}, [&] { return numResults >= firstListenerResults; });
 
   RefPtr<TestDeviceInputConsumerTrack> lateTrack;
   DispatchFunction([&] {
     lateTrack = TestDeviceInputConsumerTrack::Create(graph);
     lateTrack->ConnectDeviceInput(device, lateListener, PRINCIPAL_HANDLE_NONE);
   });
-  IterateUntil({stream}, [&] { return numResults >= 2; });
+  IterateUntil({stream}, [&] { return numResults >= lateListenerResults; });
 
   // Clean up.
   DispatchFunction([&] {
@@ -5224,6 +5363,11 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   constexpr int generation = 1;
   constexpr uint32_t channelCount = 1;
   constexpr uint32_t newChannelCount = 2;
+  // The first listener gets a result for the first and for the new stream, and
+  // the late listener only for the new stream.
+  constexpr int firstResults = 1;
+  constexpr int firstAndNewResults = firstResults + 1;
+  constexpr int newResults = 1;
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
   cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
   CubebUtils::ForceSetCubebContext(cubeb->AsCubebContext());
@@ -5261,10 +5405,11 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   // Once for the first stream, and once for the stream re-opened for the new
   // channel count.
   RefPtr<MockAudioDataListener> firstListener =
-      makeListener(numFirstResults, 2);
+      makeListener(numFirstResults, firstAndNewResults);
   // Only for the re-opened stream, as the first stream has ended when it is
   // added.
-  RefPtr<MockAudioDataListener> lateListener = makeListener(numLateResults, 1);
+  RefPtr<MockAudioDataListener> lateListener =
+      makeListener(numLateResults, newResults);
 
   RefPtr<TestDeviceInputConsumerTrack> firstTrack;
   RefPtr<OnFallbackListener> fallbackListener;
@@ -5279,7 +5424,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   RefPtr<SmartMockCubebStream> stream = WaitFor(cubeb->StreamInitEvent());
   WaitForStreamStarted(stream);
   WaitWhileOnFallback(stream, fallbackListener);
-  IterateUntil({stream}, [&] { return numFirstResults >= 1; });
+  IterateUntil({stream}, [&] { return numFirstResults >= firstResults; });
 
   // Re-open the stream for a new channel count, with an unchanged request.
   // Add a listener after the first stream has ended, but before the new
@@ -5299,8 +5444,10 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   WaitForStreamStarted(stream);
   fallbackListener->Reset();
   WaitWhileOnFallback(stream, fallbackListener);
-  IterateUntil({stream},
-               [&] { return numFirstResults >= 2 && numLateResults >= 1; });
+  IterateUntil({stream}, [&] {
+    return numFirstResults >= firstAndNewResults &&
+           numLateResults >= newResults;
+  });
 
   // Clean up.
   DispatchFunction([&] {
@@ -5431,6 +5578,11 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   constexpr int generation = 1;
   constexpr uint32_t channelCount = 1;
   constexpr uint32_t newChannelCount = 2;
+  // The first listener gets a result for the first and for the new stream, and
+  // the late listener only for the new stream.
+  constexpr int firstResults = 1;
+  constexpr int firstAndNewResults = firstResults + 1;
+  constexpr int newResults = 1;
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
   cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
   CubebUtils::ForceSetCubebContext(cubeb->AsCubebContext());
@@ -5482,10 +5634,11 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   // Once for the first source, and once for the source restarted for the new
   // channel count.
   RefPtr<MockAudioDataListener> firstListener =
-      makeListener(numFirstResults, 2);
+      makeListener(numFirstResults, firstAndNewResults);
   // Only for the restarted source, as the first source has stopped when it is
   // added.
-  RefPtr<MockAudioDataListener> lateListener = makeListener(numLateResults, 1);
+  RefPtr<MockAudioDataListener> lateListener =
+      makeListener(numLateResults, newResults);
 
   RefPtr<TestDeviceInputConsumerTrack> nativeTrack;
   RefPtr<OnFallbackListener> fallbackListener;
@@ -5528,7 +5681,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
                                    PRINCIPAL_HANDLE_NONE);
   });
   IterateUntil({nativeStream, nonNativeStream},
-               [&] { return numFirstResults >= 1; });
+               [&] { return numFirstResults >= firstResults; });
 
   // Restart the source for a new channel count, with an unchanged request, and
   // add a listener in the same batch of control messages, i.e. after the first
@@ -5543,8 +5696,10 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
                                   PRINCIPAL_HANDLE_NONE);
   });
   EXPECT_EQ(nonNativeStream->InputChannels(), newChannelCount);
-  IterateUntil({nativeStream, nonNativeStream},
-               [&] { return numFirstResults >= 2 && numLateResults >= 1; });
+  IterateUntil({nativeStream, nonNativeStream}, [&] {
+    return numFirstResults >= firstAndNewResults &&
+           numLateResults >= newResults;
+  });
 
   // Clean up.
   nsTArray<RefPtr<SmartMockCubebStream>> destroyedStreams;
@@ -5584,6 +5739,11 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   // request takes the next generation from the graph.
   constexpr int firstGeneration = 1;
   constexpr int secondGeneration = firstGeneration + 1;
+  // Each request is notified once, and gets one result that is not ignored.
+  constexpr int firstRequests = 1;
+  constexpr int secondRequests = firstRequests + 1;
+  constexpr int firstResults = 1;
+  constexpr int secondResults = firstResults + 1;
   constexpr uint32_t channelCount = 1;
   constexpr uint32_t newChannelCount = 2;
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
@@ -5687,7 +5847,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
                                        PRINCIPAL_HANDLE_NONE);
   });
   IterateUntil({nativeStream, nonNativeStream},
-               [&] { return numResults >= 1; });
+               [&] { return numResults >= firstResults; });
 
   // Request new params from the first source, and restart the source for a new
   // channel count, before the first source's result can reach the graph, as
@@ -5705,7 +5865,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
     requestedParams = secondParams;
     // The request is updated as the non-native track processes input, which
     // takes an iteration that advances graph time.
-    while (numRequests < 2) {
+    while (numRequests < secondRequests) {
       EXPECT_EQ(nativeStream->ManualDataCallback(WEBAUDIO_BLOCK_SIZE),
                 MockCubebStream::KeepProcessing::Yes);
     }
@@ -5716,7 +5876,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   EXPECT_NE(nonNativeStream, firstNonNativeStream);
   EXPECT_EQ(nonNativeStream->InputChannels(), newChannelCount);
   IterateUntil({nativeStream, nonNativeStream},
-               [&] { return numResults >= 2; });
+               [&] { return numResults >= secondResults; });
   EXPECT_EQ(nonNativeStream->InputProcessingParams(), secondParams);
 
   // The first source settles its request on its task queue before it destroys
@@ -5768,6 +5928,8 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingFailureFallback) {
   // Each request takes the next generation from the graph.
   constexpr int voiceGeneration = 1;
   constexpr int regularGeneration = voiceGeneration + 1;
+  // Only the voice stream gets a result, the failure.
+  constexpr int voiceResults = 1;
   constexpr uint32_t channelCount = 1;
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
   cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
@@ -5840,7 +6002,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph, PlatformProcessingFailureFallback) {
     }
   });
   std::tie(stream) = WaitFor(initPromise).unwrap()[0];
-  EXPECT_EQ(numResults, 1);
+  EXPECT_EQ(numResults, voiceResults);
   EXPECT_FALSE(IsVoiceStream(stream));
   EXPECT_EQ(stream->InputProcessingParams(), CUBEB_INPUT_PROCESSING_PARAM_NONE);
   WaitForStreamStarted(stream);
@@ -5873,6 +6035,9 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   // request takes the next generation from the graph.
   constexpr int voiceGeneration = 1;
   constexpr int regularGeneration = voiceGeneration + 1;
+  // Only the voice stream gets a result, the failure.
+  constexpr int voiceResults = 1;
+  constexpr int regularRequests = 1;
   constexpr uint32_t channelCount = 1;
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
   cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
@@ -5957,14 +6122,16 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   // known, the source is restarted with a regular stream. Wait for both
   // streams at once, as the failure can be known any time after the first.
   RefPtr<TestDeviceInputConsumerTrack> nonNativeTrack;
-  auto initPromise = TakeN(cubeb->StreamInitEvent(), 2);
+  constexpr size_t voiceAndRegularStreams = 2;
+  auto initPromise = TakeN(cubeb->StreamInitEvent(), voiceAndRegularStreams);
   DispatchFunction([&] {
     nonNativeTrack = TestDeviceInputConsumerTrack::Create(graph);
     nonNativeTrack->ConnectDeviceInput(nonNativeDevice, nonNativeListener,
                                        PRINCIPAL_HANDLE_NONE);
     // See the TakeN caveat in PlatformProcessingNonNativeToNativeSwitch.
     DispatchFunction([&] {
-      IterateUntil({nativeStream}, [&] { return numRegularRequests >= 1; });
+      IterateUntil({nativeStream},
+                   [&] { return numRegularRequests >= regularRequests; });
     });
   });
   auto streams = WaitFor(initPromise).unwrap();
@@ -5973,7 +6140,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   EXPECT_EQ(voiceStream->GetInputDeviceID(), nonNativeDevice);
   EXPECT_TRUE(IsVoiceStream(voiceStream));
   EXPECT_EQ(nonNativeStream->GetInputDeviceID(), nonNativeDevice);
-  EXPECT_EQ(numResults, 1);
+  EXPECT_EQ(numResults, voiceResults);
   EXPECT_FALSE(IsVoiceStream(nonNativeStream));
   EXPECT_EQ(nonNativeStream->InputProcessingParams(),
             CUBEB_INPUT_PROCESSING_PARAM_NONE);
