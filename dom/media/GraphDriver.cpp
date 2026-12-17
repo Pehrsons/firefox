@@ -1492,16 +1492,17 @@ void AudioCallbackDriver::SetInputProcessingParams(
          fmt::ptr(this), CubebUtils::ProcessingParamsToString(requested).get(),
          generation, CubebUtils::ProcessingParamsToString(params).get(),
          CubebUtils::ProcessingParamsToString(supported).get()));
-    if (params == mConfiguredInputProcessingParams) {
+    if (mConfiguredInputProcessingParams == Some(params)) {
       LOG(LogLevel::Debug,
           ("AudioCallbackDriver {}, no change in processing params {}. Not "
            "attempting reconfiguration.",
            fmt::ptr(this), CubebUtils::ProcessingParamsToString(params).get()));
       return Some(params);
     }
-    mConfiguredInputProcessingParams = params;
+    mConfiguredInputProcessingParams = Nothing();
     r = cubeb_stream_set_input_processing_params(streamLocked.ref(), params);
     if (r == CUBEB_OK) {
+      mConfiguredInputProcessingParams = Some(params);
       LOG(LogLevel::Info,
           ("AudioCallbackDriver {}, input processing params set to {}",
            fmt::ptr(this), CubebUtils::ProcessingParamsToString(params).get()));

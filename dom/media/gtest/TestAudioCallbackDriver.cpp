@@ -678,6 +678,10 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY {
     EXPECT_CALL(*graph, NotifySetRequestedInputProcessingParamsResult(
                             driver.get(), 105, Eq(std::ref(applyErrorResult))))
         .WillOnce(signal);
+    // Same supported params as the failed request.
+    EXPECT_CALL(*graph, NotifySetRequestedInputProcessingParamsResult(
+                            driver.get(), 106, Eq(std::ref(applyErrorResult))))
+        .WillOnce(signal);
   }
 
 #ifdef DEBUG
@@ -747,6 +751,14 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY {
   cubeb->SetInputProcessingApplyRv(applyError);
   setParams(105, CUBEB_INPUT_PROCESSING_PARAM_NOISE_SUPPRESSION);
   waitForSignal(105);
+
+  // A request that is reduced to the params that failed to apply is attempted
+  // anew, rather than assumed to be configured.
+  cubeb->SetSupportedInputProcessingParams(
+      CUBEB_INPUT_PROCESSING_PARAM_NOISE_SUPPRESSION, CUBEB_OK);
+  setParams(106, CUBEB_INPUT_PROCESSING_PARAM_NOISE_SUPPRESSION |
+                     CUBEB_INPUT_PROCESSING_PARAM_ECHO_CANCELLATION);
+  waitForSignal(106);
 
   // This will block untill all events have been executed.
   MOZ_KnownLive(driver)->Shutdown();

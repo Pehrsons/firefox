@@ -787,10 +787,11 @@ class AudioCallbackDriver final : public GraphDriver,
    * must run serially for access to mAudioStream. */
   const RefPtr<TaskQueue> mCubebOperationThread;
   cubeb_device_pref mInputDevicePreference = CUBEB_DEVICE_PREF_NONE;
-  /* Params that have been attempted to set on mAudioStream, after filtering by
-   * supported processing params. Cubeb operation thread only. */
-  cubeb_input_processing_params mConfiguredInputProcessingParams =
-      CUBEB_INPUT_PROCESSING_PARAM_NONE;
+  /* Params that have been set on mAudioStream, after filtering by supported
+   * processing params. Nothing if unknown, e.g. after failing to set them.
+   * Cubeb operation thread only. */
+  Maybe<cubeb_input_processing_params> mConfiguredInputProcessingParams =
+      Some(CUBEB_INPUT_PROCESSING_PARAM_NONE);
   /* The input processing params and generation requested from this audio
    * driver. Once started, audio callback thread only. */
   AudioInputProcessingParamsRequest mInputProcessingRequest;

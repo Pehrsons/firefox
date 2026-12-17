@@ -303,7 +303,7 @@ TEST(TestAudioInputSource, InputProcessing)
   EXPECT_CALL(*listener,
               AudioStateCallback(
                   sourceId, AudioInputSource::EventListener::State::Stopped))
-      .Times(10);
+      .Times(12);
 
   RefPtr<AudioInputSource> ais = MakeRefPtr<AudioInputSource>(
       std::move(listener), sourceId, deviceId, channels, true, testPrincipal,
@@ -355,6 +355,26 @@ TEST(TestAudioInputSource, InputProcessing)
   constexpr int propagatedError = 99;
   cubeb->SetInputProcessingApplyRv(propagatedError);
   test(CUBEB_INPUT_PROCESSING_PARAM_ECHO_CANCELLATION, Err(propagatedError));
+
+  // Requesting the same params again after a failure attempts them anew,
+  // rather than assuming they are configured.
+  {
+    RefPtr<ProcessingPromise> p1;
+    RefPtr<ProcessingPromise> p2;
+    DispatchFunction([&] {
+      ais->Init();
+      p1 = ais->SetRequestedProcessingParams(
+          CUBEB_INPUT_PROCESSING_PARAM_ECHO_CANCELLATION);
+      p2 = ais->SetRequestedProcessingParams(
+          CUBEB_INPUT_PROCESSING_PARAM_ECHO_CANCELLATION);
+    });
+    ProcessEventQueue();
+    EXPECT_EQ(WaitFor(p1), Err(propagatedError));
+    EXPECT_EQ(WaitFor(p2), Err(propagatedError));
+
+    DispatchFunction([&] { ais->Stop(); });
+    (void)WaitFor(cubeb->StreamDestroyEvent());
+  }
 
   ais = nullptr;  // Drop the SharedThreadPool here.
 }

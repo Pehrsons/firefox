@@ -110,7 +110,7 @@ void AudioInputSource::Start() {
               "stream is destroyed directly!",
               fmt::ptr(self.get()));
           mStream = nullptr;
-          mConfiguredProcessingParams = CUBEB_INPUT_PROCESSING_PARAM_NONE;
+          mConfiguredProcessingParams = Some(CUBEB_INPUT_PROCESSING_PARAM_NONE);
         }
       })));
 }
@@ -137,7 +137,7 @@ void AudioInputSource::Stop() {
               fmt::ptr(self.get()));
         }
         mStream = nullptr;
-        mConfiguredProcessingParams = CUBEB_INPUT_PROCESSING_PARAM_NONE;
+        mConfiguredProcessingParams = Some(CUBEB_INPUT_PROCESSING_PARAM_NONE);
       })));
 }
 
@@ -177,13 +177,14 @@ auto AudioInputSource::SetRequestedProcessingParams(
           return;
         }
         aParams &= supportedParams;
-        if (aParams == mConfiguredProcessingParams) {
+        if (mConfiguredProcessingParams == Some(aParams)) {
           holder.Resolve(aParams, "AudioInputSource::SetProcessingParams");
           return;
         }
-        mConfiguredProcessingParams = aParams;
+        mConfiguredProcessingParams = Nothing();
         r = mStream->SetProcessingParams(aParams);
         if (r == CUBEB_OK) {
+          mConfiguredProcessingParams = Some(aParams);
           holder.Resolve(aParams, "AudioInputSource::SetProcessingParams");
           return;
         }

@@ -10,6 +10,7 @@
 #include "CubebInputStream.h"
 #include "CubebUtils.h"
 #include "TimeUnits.h"
+#include "mozilla/Maybe.h"
 #include "mozilla/MozPromise.h"
 #include "mozilla/ProfilerUtils.h"
 #include "mozilla/RefPtr.h"
@@ -125,9 +126,10 @@ class AudioInputSource : public CubebInputStream::Listener {
   UniquePtr<CubebInputStream> mStream;
 
   // The params configured on the cubeb stream, after filtering away unsupported
-  // params. mTaskThread only.
-  cubeb_input_processing_params mConfiguredProcessingParams =
-      CUBEB_INPUT_PROCESSING_PARAM_NONE;
+  // params. Nothing if unknown, e.g. after failing to set them. mTaskThread
+  // only.
+  Maybe<cubeb_input_processing_params> mConfiguredProcessingParams =
+      Some(CUBEB_INPUT_PROCESSING_PARAM_NONE);
 
   struct Empty {};
 
