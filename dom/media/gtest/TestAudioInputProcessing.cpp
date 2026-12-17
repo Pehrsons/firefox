@@ -500,6 +500,12 @@ TEST(TestAudioInputProcessing, VoiceInput)
   // Each request to the platform takes a new generation.
   constexpr int failedGeneration = 1;
   constexpr int unsupportedGeneration = failedGeneration + 1;
+#ifdef XP_MACOSX
+  // On macOS a voice stream needs all of AEC, AGC and NS from the platform.
+  constexpr bool anyProcessingWantsVoice = false;
+#else
+  constexpr bool anyProcessingWantsVoice = true;
+#endif
   auto graph = MakeRefPtr<NiceMock<MockGraph>>(rate);
   graph->Init(channels);
 
@@ -510,12 +516,7 @@ TEST(TestAudioInputProcessing, VoiceInput)
   settings.mAecOn = true;
   settings.mNoiseOn = true;
   aip->ApplySettings(graph, nullptr, settings);
-#ifdef XP_MACOSX
-  // On macOS a voice stream needs all processing.
-  EXPECT_FALSE(aip->IsVoiceInput(graph));
-#else
-  EXPECT_TRUE(aip->IsVoiceInput(graph));
-#endif
+  EXPECT_EQ(aip->IsVoiceInput(graph), anyProcessingWantsVoice);
 
   settings.mAgcOn = true;
   aip->ApplySettings(graph, nullptr, settings);
@@ -526,12 +527,7 @@ TEST(TestAudioInputProcessing, VoiceInput)
   settings.mAgcOn = true;
   aip->ApplySettings(graph, nullptr, settings);
   EXPECT_FALSE(aip->IsPassThrough(graph));
-#ifdef XP_MACOSX
-  // On macOS on a regular stream.
-  EXPECT_FALSE(aip->IsVoiceInput(graph));
-#else
-  EXPECT_TRUE(aip->IsVoiceInput(graph));
-#endif
+  EXPECT_EQ(aip->IsVoiceInput(graph), anyProcessingWantsVoice);
 
   // A failure to apply platform processing falls back to libwebrtc.
   settings.mAecOn = true;
@@ -541,39 +537,25 @@ TEST(TestAudioInputProcessing, VoiceInput)
       graph, failedGeneration, aip->RequestedInputProcessingParams(graph));
   aip->NotifySetRequestedInputProcessingParamsResult(graph, failedGeneration,
                                                      Err(CUBEB_ERROR));
-#ifdef XP_MACOSX
-  // On macOS on a regular stream.
-  EXPECT_FALSE(aip->IsVoiceInput(graph));
-#else
-  EXPECT_TRUE(aip->IsVoiceInput(graph));
-#endif
+  EXPECT_EQ(aip->IsVoiceInput(graph), anyProcessingWantsVoice);
 
   // Applying settings again retries platform processing.
   aip->ApplySettings(graph, nullptr, settings);
   EXPECT_TRUE(aip->IsVoiceInput(graph));
 
-  // Without platform processing support any processing wants a voice stream.
+  // Without platform processing support, libwebrtc processes all of it.
   aip->NotifySetRequestedInputProcessingParams(
       graph, unsupportedGeneration, aip->RequestedInputProcessingParams(graph));
   aip->NotifySetRequestedInputProcessingParamsResult(
       graph, unsupportedGeneration, Err(CUBEB_ERROR_NOT_SUPPORTED));
   settings.mAecOn = false;
   aip->ApplySettings(graph, nullptr, settings);
-#ifdef XP_MACOSX
-  // Except on macOS, where a voice stream needs platform processing.
-  EXPECT_FALSE(aip->IsVoiceInput(graph));
-#else
-  EXPECT_TRUE(aip->IsVoiceInput(graph));
-#endif
+  EXPECT_EQ(aip->IsVoiceInput(graph), anyProcessingWantsVoice);
 
   // Same without platform processing enabled.
   settings.mUsePlatformProcessing = false;
   aip->ApplySettings(graph, nullptr, settings);
-#ifdef XP_MACOSX
-  EXPECT_FALSE(aip->IsVoiceInput(graph));
-#else
-  EXPECT_TRUE(aip->IsVoiceInput(graph));
-#endif
+  EXPECT_EQ(aip->IsVoiceInput(graph), anyProcessingWantsVoice);
 
   // No processing wants no voice stream.
   settings.mAgcOn = false;
