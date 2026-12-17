@@ -1706,10 +1706,14 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
     processingTrack->ConnectDeviceInput(deviceId, listener,
                                         PRINCIPAL_HANDLE_NONE);
 
+    // Settings that want a voice stream on all platforms, so that only the
+    // pref keeps it from being one.
     MediaEnginePrefs settings;
     settings.mChannels = 2;
+    settings.mAecOn = true;
     settings.mAgcOn = true;
-    settings.mUsePlatformProcessing = false;
+    settings.mNoiseOn = true;
+    settings.mUsePlatformProcessing = true;
     QueueApplySettings(processingTrack, listener, settings);
   });
 
@@ -1718,41 +1722,7 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
     stream = WaitFor(cubeb->StreamInitEvent());
   }
   ASSERT_TRUE(stream->mHasInput);
-
-  using PreferencePromise =
-      MozPromise<AudioInputType, nsresult, /* IsExclusive = */ true>;
-  struct PreferenceMessage : public ControlMessage {
-    const CubebUtils::AudioDeviceID mDeviceId;
-    MozPromiseHolder<PreferencePromise> mHolder;
-
-    PreferenceMessage(AudioProcessingTrack* aTrack,
-                      CubebUtils::AudioDeviceID aDeviceId,
-                      MozPromiseHolder<PreferencePromise>&& aHolder)
-        : ControlMessage(aTrack),
-          mDeviceId(aDeviceId),
-          mHolder(std::move(aHolder)) {}
-
-    void Run() override {
-      const AudioInputType preference =
-          mTrack->GraphImpl()->AudioInputDevicePreference(mDeviceId);
-      MOZ_ALWAYS_SUCCEEDS(mTrack->GraphImpl()->Dispatch(NS_NewRunnableFunction(
-          "TestAudioTrackGraph::PreferenceMessage",
-          [holder = std::move(mHolder), preference]() mutable {
-            holder.Resolve(preference, __func__);
-          })));
-    }
-  };
-
-  MozPromiseHolder<PreferencePromise> holder;
-  RefPtr<PreferencePromise> preference = holder.Ensure(__func__);
-  DispatchFunction([&] {
-    processingTrack->GraphImpl()->AppendMessage(
-        std::make_unique<PreferenceMessage>(processingTrack, deviceId,
-                                            std::move(holder)));
-  });
-  Result<AudioInputType, nsresult> result = WaitFor(preference);
-  ASSERT_TRUE(result.isOk());
-  EXPECT_EQ(result.unwrap(), AudioInputType::Unknown);
+  EXPECT_FALSE(stream->InputPrefs() & CUBEB_STREAM_PREF_VOICE);
 
   DispatchFunction([&] {
     outputTrack->RemoveAudioOutput((void*)1);
