@@ -379,6 +379,12 @@ pub fn test_get_devices_in_scope(scope: Scope) -> Vec<AudioObjectID> {
     devices
 }
 
+pub fn test_get_duplex_devices() -> Vec<AudioObjectID> {
+    let mut devices = test_get_devices_in_scope(Scope::Output);
+    devices.retain(|device| test_device_in_scope(*device, Scope::Input));
+    devices
+}
+
 pub fn get_devices_info_in_scope(scope: Scope) -> Vec<TestDeviceInfo> {
     debug_assert_not_running_serially();
     fn print_info(info: &TestDeviceInfo) {
@@ -418,15 +424,15 @@ impl TestDeviceInfo {
     }
 
     fn get_label(id: AudioObjectID, scope: Scope) -> String {
-        match run_serially_forward_panics(|| get_device_uid(id, scope.into())) {
-            Ok(uid) => uid.into_string(),
+        match run_serially_forward_panics(|| get_device_label(id, scope.into())) {
+            Ok(label) => label.into_string(),
             Err(status) => format!("Unknow. Error: {}", status).to_string(),
         }
     }
 
     fn get_uid(id: AudioObjectID, scope: Scope) -> String {
-        match run_serially_forward_panics(|| get_device_label(id, scope.into())) {
-            Ok(label) => label.into_string(),
+        match run_serially_forward_panics(|| get_device_uid(id, scope.into())) {
+            Ok(uid) => uid.into_string(),
             Err(status) => format!("Unknown. Error: {}", status).to_string(),
         }
     }

@@ -86,9 +86,22 @@ const APPLE_STUDIO_DISPLAY_USB_ID: &str = "05AC:1114";
 const SAFE_MIN_LATENCY_FRAMES: u32 = 128;
 const SAFE_MAX_LATENCY_FRAMES: u32 = 512;
 
+// Stall tolerance of the input ring buffer, not latency.
+const INPUT_BUFFER_STALL_TOLERANCE_MS: f64 = 85.0;
+
 const VPIO_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MACOS_KERNEL_MAJOR_VERSION_MONTEREY: u32 = 21;
+
+static AGGREGATE_DEVICE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_aggregate_device_enabled(enabled: bool) {
+    AGGREGATE_DEVICE_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+pub fn aggregate_device_enabled() -> bool {
+    AGGREGATE_DEVICE_ENABLED.load(Ordering::SeqCst)
+}
 
 // Global registry for tracking valid sync callback pointers.
 static SYNC_CALLBACK_REGISTRY: LazyLock<Mutex<HashSet<usize>>> =
@@ -538,6 +551,13 @@ fn minimum_resampling_input_frames(
     (input_rate * output_frames as f64 / output_rate).ceil() as usize
 }
 
+fn input_buffer_capacity_frames(input_rate: f64) -> usize {
+    // Eight callbacks of the expected size in a row, and at least the stall tolerance.
+    let stall_tolerance_frames =
+        (INPUT_BUFFER_STALL_TOLERANCE_MS * input_rate / 1000.0).ceil() as usize;
+    cmp::max(8 * SAFE_MAX_LATENCY_FRAMES as usize, stall_tolerance_frames)
+}
+
 fn audiounit_make_silent(io_data: &AudioBuffer) {
     assert!(!io_data.mData.is_null());
     let bytes = unsafe {
@@ -918,15 +938,19 @@ extern "C" fn audiounit_output_callback(
             output_frames as usize,
         );
         let buffered_input_frames = input_buffer_manager.available_frames_from_consumer();
+        // A reclocking resampler keeps its own input cushion and needs every buffered frame,
+        // including none, so it is never trimmed or padded with silence here.
+        let reclocking = stm.core_stream_data.reclocking;
         // Else if the input has buffered a lot already because the output started late, we
         // need to trim the input buffer
-        if prev_frames_written == 0 && buffered_input_frames > input_frames_needed {
+        if !reclocking && prev_frames_written == 0 && buffered_input_frames > input_frames_needed {
             input_buffer_manager.trim(input_frames_needed);
             let popped_frames = buffered_input_frames - input_frames_needed;
             cubeb_alog!("Dropping {} frames in input buffer.", popped_frames);
         }
 
-        let input_frames = if input_frames_needed > buffered_input_frames
+        let input_frames = if !reclocking
+            && input_frames_needed > buffered_input_frames
             && (stm.switching_device.load(Ordering::SeqCst)
                 || stm.reinit_pending.load(Ordering::SeqCst)
                 || stm.frames_read.load(Ordering::SeqCst) == 0)
@@ -3317,6 +3341,7 @@ struct CoreStreamData<'ctx> {
     aggregate_device: Option<AggregateDevice>,
     mixer: Option<Mixer>,
     resampler: Resampler,
+    reclocking: bool,
     // Stream creation parameters.
     input_stream_params: StreamParams,
     output_stream_params: StreamParams,
@@ -3360,6 +3385,7 @@ impl Default for CoreStreamData<'_> {
             aggregate_device: None,
             mixer: None,
             resampler: Resampler::default(),
+            reclocking: false,
             input_stream_params: StreamParams::from(ffi::cubeb_stream_params {
                 format: ffi::CUBEB_SAMPLE_FLOAT32NE,
                 rate: 0,
@@ -3431,6 +3457,7 @@ impl<'ctx> CoreStreamData<'ctx> {
             aggregate_device: None,
             mixer: None,
             resampler: Resampler::default(),
+            reclocking: false,
             input_stream_params: in_stm_params,
             output_stream_params: out_stm_params,
             input_dev_desc: AudioStreamBasicDescription::default(),
@@ -3547,6 +3574,13 @@ impl<'ctx> CoreStreamData<'ctx> {
         self.output_stream_params.rate() > 0
     }
 
+    // Whether a liveness listener on `device` is already registered, in either direction.
+    fn has_alive_listener_on(&self, device: AudioObjectID) -> bool {
+        [&self.input_alive_listener, &self.output_alive_listener]
+            .iter()
+            .any(|listener| listener.as_ref().is_some_and(|l| l.device == device))
+    }
+
     fn using_voice_processing_unit(&self) -> bool {
         self.voiceprocessing_unit_handle.is_some()
     }
@@ -3573,6 +3607,18 @@ impl<'ctx> CoreStreamData<'ctx> {
                 return false;
             }
         };
+        // CoreAudio reports clock domain 0 when it is unknown.
+        if input_domain == 0 || output_domain == 0 {
+            let same_device = self.input_device.id == self.output_device.id;
+            cubeb_log!(
+                "({:p}) Unknown clock domain (input: {}, output: {}), same_device={}.",
+                self.stm_ptr,
+                input_domain,
+                output_domain,
+                same_device
+            );
+            return same_device;
+        }
         input_domain == output_domain
     }
 
@@ -3707,10 +3753,19 @@ impl<'ctx> CoreStreamData<'ctx> {
                 );
             }
             // Only use an aggregate device when the device are different.
-            self.has_input()
+            let aggregate_eligible = self.has_input()
                 && self.has_output()
                 && self.input_device.id != self.output_device.id
-                && !either_already_aggregate
+                && !either_already_aggregate;
+            if aggregate_eligible && !aggregate_device_enabled() {
+                cubeb_log!(
+                    "({:p}) Aggregate device disabled, using regular AudioUnits.",
+                    self.stm_ptr
+                );
+                false
+            } else {
+                aggregate_eligible
+            }
         };
 
         // Create an AudioUnit:
@@ -4036,7 +4091,7 @@ impl<'ctx> CoreStreamData<'ctx> {
             // the raw data taken from input callback.
             self.input_buffer_manager = Some(BufferManager::new(
                 self.input_stream_params.format(),
-                SAFE_MAX_LATENCY_FRAMES as usize,
+                input_buffer_capacity_frames(self.input_dev_desc.mSampleRate),
                 self.input_dev_desc.mChannelsPerFrame as usize,
                 self.input_dev_desc
                     .mChannelsPerFrame
@@ -4370,10 +4425,9 @@ impl<'ctx> CoreStreamData<'ctx> {
 
         // Only reclock if there is an input and we couldn't use an aggregate device, and the
         // devices are not part of the same clock domain.
-        let reclock_policy = if self.aggregate_device.is_none()
-            && !using_voice_processing_unit
-            && !same_clock_domain
-        {
+        self.reclocking =
+            self.aggregate_device.is_none() && !using_voice_processing_unit && !same_clock_domain;
+        let reclock_policy = if self.reclocking {
             cubeb_log!(
                 "Reclocking duplex steam using_aggregate_device={} same_clock_domain={}",
                 self.aggregate_device.is_some(),
@@ -4516,23 +4570,24 @@ impl<'ctx> CoreStreamData<'ctx> {
             return Err(r);
         }
 
-        // We have either default_input_listener or input_alive_listener.
+        // Same-device duplex shares the output liveness listener: CoreAudio rejects
+        // registering the same object/address/callback/client-data tuple twice.
+        let has_input_alive_listener = self.input_alive_listener.is_some()
+            || (self.default_input_listener.is_none()
+                && self.has_alive_listener_on(self.input_device.id));
+
+        // We have either default_input_listener or a liveness listener covering input.
         // We cannot have both of them at the same time.
         assert!(
             !self.has_input()
-                || ((self.default_input_listener.is_some() != self.input_alive_listener.is_some())
-                    && (self.default_input_listener.is_some()
-                        || self.input_alive_listener.is_some()))
+                || (self.default_input_listener.is_some() != has_input_alive_listener)
         );
 
         // We have either default_output_listener or output_alive_listener.
         // We cannot have both of them at the same time.
         assert!(
             !self.has_output()
-                || ((self.default_output_listener.is_some()
-                    != self.output_alive_listener.is_some())
-                    && (self.default_output_listener.is_some()
-                        || self.output_alive_listener.is_some()))
+                || (self.default_output_listener.is_some() != self.output_alive_listener.is_some())
         );
 
         Ok(())
@@ -4704,6 +4759,7 @@ impl<'ctx> CoreStreamData<'ctx> {
                 .input_device
                 .flags
                 .contains(device_flags::DEV_SELECTED_DEFAULT)
+                && !self.has_alive_listener_on(self.input_device.id)
             {
                 self.input_alive_listener = Some(device_property_listener::new(
                     self.input_device.id,

@@ -1237,7 +1237,7 @@ dependencies = [
 [[package]]
 name = "coreaudio-sys-utils"
 version = "0.1.0"
-source = "git+https://github.com/mozilla/cubeb-coreaudio-rs?rev=927f495c2d28c43e4712bc2116003b468571e4aa#927f495c2d28c43e4712bc2116003b468571e4aa"
+source = "git+https://github.com/mozilla/cubeb-coreaudio-rs?rev=8a245a39c946108d810f51001925a93591585ae1#8a245a39c946108d810f51001925a93591585ae1"
 dependencies = [
  "core-foundation-sys",
  "coreaudio-sys",
@@ -1593,7 +1593,7 @@ dependencies = [
 [[package]]
 name = "cubeb-coreaudio"
 version = "0.1.0"
-source = "git+https://github.com/mozilla/cubeb-coreaudio-rs?rev=927f495c2d28c43e4712bc2116003b468571e4aa#927f495c2d28c43e4712bc2116003b468571e4aa"
+source = "git+https://github.com/mozilla/cubeb-coreaudio-rs?rev=8a245a39c946108d810f51001925a93591585ae1#8a245a39c946108d810f51001925a93591585ae1"
 dependencies = [
  "audio-mixer",
  "bitflags 2.10.0",
