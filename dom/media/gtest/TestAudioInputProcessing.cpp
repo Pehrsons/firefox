@@ -518,15 +518,19 @@ TEST(TestAudioInputProcessing, VoiceInput)
   aip->ApplySettings(graph, nullptr, settings);
   EXPECT_TRUE(aip->IsVoiceInput(graph));
 
-  // With platform processing but no echo cancellation, a voice stream would
-  // bring no echo cancellation, so libwebrtc processes a regular stream.
+  // Without echo cancellation, libwebrtc processes the rest.
   settings.mAecOn = false;
   settings.mAgcOn = true;
   aip->ApplySettings(graph, nullptr, settings);
   EXPECT_FALSE(aip->IsPassThrough(graph));
+#ifdef XP_MACOSX
+  // On macOS on a regular stream.
   EXPECT_FALSE(aip->IsVoiceInput(graph));
+#else
+  EXPECT_TRUE(aip->IsVoiceInput(graph));
+#endif
 
-  // A failure to apply platform processing falls back to a regular stream.
+  // A failure to apply platform processing falls back to libwebrtc.
   settings.mAecOn = true;
   aip->ApplySettings(graph, nullptr, settings);
   EXPECT_TRUE(aip->IsVoiceInput(graph));
@@ -534,7 +538,12 @@ TEST(TestAudioInputProcessing, VoiceInput)
       graph, 1, aip->RequestedInputProcessingParams(graph));
   aip->NotifySetRequestedInputProcessingParamsResult(graph, 1,
                                                      Err(CUBEB_ERROR));
+#ifdef XP_MACOSX
+  // On macOS on a regular stream.
   EXPECT_FALSE(aip->IsVoiceInput(graph));
+#else
+  EXPECT_TRUE(aip->IsVoiceInput(graph));
+#endif
 
   // Applying settings again retries platform processing.
   aip->ApplySettings(graph, nullptr, settings);

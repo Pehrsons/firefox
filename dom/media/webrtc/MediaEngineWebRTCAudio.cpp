@@ -567,18 +567,11 @@ bool AudioInputProcessing::IsVoiceInput(MediaTrackGraph* aGraph) const {
       CUBEB_INPUT_PROCESSING_PARAM_NOISE_SUPPRESSION;
   return (RequestedInputProcessingParams(aGraph) & allParams) == allParams;
 #else
-  if (mPlatformProcessingEnabled &&
-      mPlatformProcessingSetError.valueOr(CUBEB_OK) !=
-          CUBEB_ERROR_NOT_SUPPORTED) {
-    // A voice stream without platform echo cancellation is of no use. Without
-    // it, process in libwebrtc on a regular stream.
-    return RequestedInputProcessingParams(aGraph) &
-           CUBEB_INPUT_PROCESSING_PARAM_ECHO_CANCELLATION;
-  }
   // If we're passing data directly without AEC or any other process, this
   // means that all voice-processing has been disabled intentionaly. In this
   // case, consider that the device is not used for voice input.
-  return !IsPassThrough(aGraph);
+  return !IsPassThrough(aGraph) ||
+         mPlatformProcessingSetParams != CUBEB_INPUT_PROCESSING_PARAM_NONE;
 #endif
 }
 
