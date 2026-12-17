@@ -299,6 +299,10 @@ int MockCubebStream::SetInputProcessingParams(
   if ((supported & aParams) != aParams) {
     return CUBEB_ERROR_INVALID_PARAMETER;
   }
+  if (!(InputPrefs() & CUBEB_STREAM_PREF_VOICE)) {
+    // Like cubeb-coreaudio, which applies params through VoiceProcessingIO.
+    return CUBEB_ERROR;
+  }
   int rv = mock->InputProcessingApplyRv();
   if (rv == CUBEB_OK) {
     MutexAutoLock l(mMutex);
