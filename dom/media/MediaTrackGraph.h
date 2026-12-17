@@ -124,7 +124,8 @@ class AudioDataListenerInterface {
 
   /**
    * Whether this listener wants the underlying audio device to be opened as a
-   * voice stream. It is opened as such only if all its listeners want it.
+   * voice stream. On macOS it is opened as such only if all its listeners
+   * want it.
    */
   virtual bool IsVoiceInput(MediaTrackGraph* aGraph) const = 0;
 

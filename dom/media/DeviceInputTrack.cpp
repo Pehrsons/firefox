@@ -314,13 +314,17 @@ bool DeviceInputTrack::HasVoiceInput() const {
           media_getusermedia_microphone_prefer_voice_stream_with_processing_enabled()) {
     return false;
   }
-  // A voice stream may apply platform processing that cannot be turned off,
-  // so only use one if all listeners want it.
+  const auto isVoiceInput = [&](const auto& aListener) {
+    return aListener->IsVoiceInput(mGraph);
+  };
+#ifdef XP_MACOSX
+  // A voice stream on macOS applies platform processing that cannot be turned
+  // off, so only use one if all listeners want it.
   return !mListeners.IsEmpty() &&
-         std::all_of(mListeners.begin(), mListeners.end(),
-                     [&](const auto& aListener) {
-                       return aListener->IsVoiceInput(mGraph);
-                     });
+         std::all_of(mListeners.begin(), mListeners.end(), isVoiceInput);
+#else
+  return std::any_of(mListeners.begin(), mListeners.end(), isVoiceInput);
+#endif
 }
 
 AudioInputProcessingParamsRequest

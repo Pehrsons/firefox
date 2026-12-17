@@ -175,7 +175,8 @@ class DeviceInputTrack : public ProcessedMediaTrack {
   // Query audio settings from its users.
   uint32_t MaxRequestedInputChannels() const;
   // Whether the device should be opened as a voice stream, i.e. voice streams
-  // are preferred and all listeners want voice input.
+  // are preferred and all listeners (on macOS) or any listener (elsewhere) want
+  // voice input.
   bool HasVoiceInput() const;
   // Query for the aggregated form of processing params from all consumers, or
   // no params if not HasVoiceInput(). If different from the previous call, the
