@@ -1786,6 +1786,132 @@ TEST_WithTailDispatch(TestAudioTrackGraph,
   WaitFor(cubeb->StreamDestroyEvent());
 }
 
+// Applies settings that change whether the AudioInputProcessing wants a voice
+// stream, to the native input device or, if aNonNative, to a non-native one
+// next to a regular native input device.
+static void TestProcessedInputVoiceDecisionChange(bool aNonNative) {
+  MockCubeb* cubeb = new MockCubeb();
+  cubeb->SetSupportedInputProcessingParams(kAllProcessingParams, CUBEB_OK);
+  CubebUtils::ForceSetCubebContext(cubeb->AsCubebContext());
+  auto unforcer = WaitFor(cubeb->ForceAudioThread()).unwrap();
+  (void)unforcer;
+
+  MediaTrackGraph* graph = MediaTrackGraphImpl::GetInstance(
+      MediaTrackGraph::SYSTEM_THREAD_DRIVER, /*Window ID*/ 1,
+      CubebUtils::PreferredSampleRate(/* aShouldResistFingerprinting */ false),
+      nullptr, AbstractThread::MainThread());
+
+  const CubebUtils::AudioDeviceID nativeDeviceId = (CubebUtils::AudioDeviceID)1;
+  const CubebUtils::AudioDeviceID deviceId =
+      aNonNative ? (CubebUtils::AudioDeviceID)2 : nativeDeviceId;
+  constexpr uint32_t channelCount = 1;
+
+  // With platform processing, a voice stream is wanted on all platforms when
+  // all of AEC, AGC and NS are requested, and on none when nothing is.
+  MediaEnginePrefs regularSettings;
+  regularSettings.mChannels = channelCount;
+  regularSettings.mUsePlatformProcessing = true;
+  regularSettings.mAecOn = false;
+  regularSettings.mAgcOn = false;
+  regularSettings.mNoiseOn = false;
+  MediaEnginePrefs voiceSettings = regularSettings;
+  voiceSettings.mAecOn = true;
+  voiceSettings.mAgcOn = true;
+  voiceSettings.mNoiseOn = true;
+
+  nsTArray<RefPtr<SmartMockCubebStream>> destroyedStreams;
+  MediaEventListener destroyListener = cubeb->StreamDestroyEvent().Connect(
+      AbstractThread::GetCurrent(),
+      [&](const RefPtr<SmartMockCubebStream>& aDestroyed) {
+        destroyedStreams.AppendElement(aDestroyed);
+      });
+
+  const auto waitForInputStream = [&](CubebUtils::AudioDeviceID aDeviceId,
+                                      MoveOnlyFunction<void()>&& aTrigger) {
+    RefPtr<SmartMockCubebStream> stream;
+    MediaEventListener initListener = cubeb->StreamInitEvent().Connect(
+        AbstractThread::GetCurrent(),
+        [&](const RefPtr<SmartMockCubebStream>& aStream) {
+          if (aStream->mHasInput && aStream->GetInputDeviceID() == aDeviceId) {
+            stream = aStream;
+          }
+        });
+    DispatchFunction(std::move(aTrigger));
+    SpinEventLoopUntil<ProcessFailureBehavior::IgnoreAndContinue>(
+        "TestProcessedInputVoiceDecisionChange"_ns, [&] { return !!stream; });
+    initListener.Disconnect();
+    return stream;
+  };
+
+  RefPtr<TestDeviceInputConsumerTrack> nativeTrack;
+  RefPtr<SmartMockCubebStream> nativeStream;
+  if (aNonNative) {
+    RefPtr<MockAudioDataListener> nativeListener =
+        MakeRefPtr<NiceMock<MockAudioDataListener>>();
+    EXPECT_CALL(*nativeListener, IsVoiceInput).WillRepeatedly(Return(false));
+    EXPECT_CALL(*nativeListener, RequestedInputChannelCount)
+        .WillRepeatedly(Return(channelCount));
+    EXPECT_CALL(*nativeListener, RequestedInputProcessingParams)
+        .WillRepeatedly(Return(CUBEB_INPUT_PROCESSING_PARAM_NONE));
+    EXPECT_CALL(*nativeListener, Disconnect);
+    nativeStream = waitForInputStream(nativeDeviceId, [&] {
+      nativeTrack = TestDeviceInputConsumerTrack::Create(graph);
+      nativeTrack->ConnectDeviceInput(nativeDeviceId, nativeListener,
+                                      PRINCIPAL_HANDLE_NONE);
+    });
+  }
+
+  RefPtr<AudioProcessingTrack> processingTrack;
+  RefPtr<AudioInputProcessing> listener;
+  RefPtr<SmartMockCubebStream> stream = waitForInputStream(deviceId, [&] {
+    processingTrack = AudioProcessingTrack::Create(graph);
+    listener = new AudioInputProcessing(channelCount);
+    processingTrack->SetInputProcessing(listener);
+    processingTrack->GraphImpl()->AppendMessage(
+        std::make_unique<StartInputProcessing>(processingTrack, listener));
+    processingTrack->ConnectDeviceInput(deviceId, listener,
+                                        PRINCIPAL_HANDLE_NONE);
+    QueueApplySettings(processingTrack, listener, regularSettings);
+  });
+  EXPECT_FALSE(IsVoiceStream(stream));
+
+  stream = waitForInputStream(deviceId, [&] {
+    QueueApplySettings(processingTrack, listener, voiceSettings);
+  });
+  EXPECT_TRUE(IsVoiceStream(stream));
+
+  stream = waitForInputStream(deviceId, [&] {
+    QueueApplySettings(processingTrack, listener, regularSettings);
+  });
+  EXPECT_FALSE(IsVoiceStream(stream));
+
+  // Clean up.
+  DispatchFunction([&] {
+    processingTrack->GraphImpl()->AppendMessage(
+        std::make_unique<StopInputProcessing>(processingTrack, listener));
+    processingTrack->DisconnectDeviceInput();
+    processingTrack->Destroy();
+    if (nativeTrack) {
+      nativeTrack->Destroy();
+    }
+  });
+  SpinEventLoopUntil<ProcessFailureBehavior::IgnoreAndContinue>(
+      "TestProcessedInputVoiceDecisionChange"_ns, [&] {
+        return destroyedStreams.Contains(stream) &&
+               (!nativeStream || destroyedStreams.Contains(nativeStream));
+      });
+  destroyListener.Disconnect();
+}
+
+TEST_WithTailDispatch(TestAudioTrackGraph, ProcessedInputVoiceDecisionChange) {
+  TestProcessedInputVoiceDecisionChange(/* aNonNative */ false);
+}
+
+TEST_WithTailDispatch(TestAudioTrackGraph,
+                      ProcessedInputVoiceDecisionChangeNonNative) {
+  TestProcessedInputVoiceDecisionChange(/* aNonNative */ true);
+}
+
 TEST_WithTailDispatch(TestAudioTrackGraph, ReConnectDeviceInput) {
   MockCubeb* cubeb = new MockCubeb(MockCubeb::RunningMode::Manual);
   CubebUtils::ForceSetCubebContext(cubeb->AsCubebContext());
