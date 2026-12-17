@@ -948,6 +948,12 @@ has_output(cubeb_stream * stm)
   return stm->output_stream_params.rate != 0;
 }
 
+bool
+has_real_output(cubeb_stream * stm)
+{
+  return has_output(stm) && !stm->has_dummy_output;
+}
+
 double
 stream_to_mix_samplerate_ratio(cubeb_stream_params & stream,
                                cubeb_stream_params & mixer)
@@ -1010,8 +1016,8 @@ frames_to_hns(uint32_t rate, uint32_t frames)
 static size_t
 frames_to_bytes_before_mix(cubeb_stream * stm, size_t frames)
 {
-  // This is called only when we has a output client.
-  XASSERT(has_output(stm));
+  // This is called only when we have a real output client.
+  XASSERT(has_real_output(stm));
   return stm->output_stream_params.channels * stm->bytes_per_sample * frames;
 }
 
@@ -1026,7 +1032,7 @@ refill(cubeb_stream * stm, void * input_buffer, long input_frames_count,
   /* If we need to upmix after resampling, resample into the mix buffer to
      avoid a copy. Avoid exposing output if it is a dummy stream. */
   void * dest = nullptr;
-  if (has_output(stm) && !stm->has_dummy_output) {
+  if (has_real_output(stm)) {
     if (stm->output_mixer) {
       dest = stm->mix_buffer.data();
     } else {
@@ -1062,9 +1068,9 @@ refill(cubeb_stream * stm, void * input_buffer, long input_frames_count,
   /* If this is not true, there will be glitches.
      It is alright to have produced less frames if we are draining, though. */
   XASSERT(out_frames == output_frames_needed || stm->draining ||
-          !has_output(stm) || stm->has_dummy_output);
+          !has_real_output(stm));
 
-  if (has_output(stm) && !stm->has_dummy_output && volume != 1.0) {
+  if (has_real_output(stm) && volume != 1.0) {
     // Adjust the output volume.
     // Note: This could be integrated with the remixing below.
     long out_samples = out_frames * stm->output_stream_params.channels;
@@ -1094,7 +1100,7 @@ refill(cubeb_stream * stm, void * input_buffer, long input_frames_count,
 
   // We don't bother mixing dummy output as it will be silenced, otherwise mix
   // output if needed
-  if (!stm->has_dummy_output && has_output(stm) && stm->output_mixer) {
+  if (has_real_output(stm) && stm->output_mixer) {
     XASSERT(dest == stm->mix_buffer.data());
     size_t dest_size =
         out_frames * stm->output_stream_params.channels * stm->bytes_per_sample;
@@ -2030,12 +2036,32 @@ waveformatex_update_derived_properties(WAVEFORMATEX * format)
   }
 }
 
+#define DIRECTION_NAME (direction == eCapture ? "capture" : "render")
+
+static void
+log_wave_format(cubeb_stream * stm, EDataFlow direction, char const * what,
+                WAVEFORMATEX const * fmt)
+{
+  DWORD mask = 0;
+  bool is_float = fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT;
+  if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+    WAVEFORMATEXTENSIBLE const * ext =
+        reinterpret_cast<WAVEFORMATEXTENSIBLE const *>(fmt);
+    mask = ext->dwChannelMask;
+    is_float = ext->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+  }
+  LOG("(%p) %s %s: tag=0x%x c=%u mask=0x%lx r=%lu %s%u", stm, DIRECTION_NAME,
+      what, fmt->wFormatTag, fmt->nChannels, mask, fmt->nSamplesPerSec,
+      is_float ? "f" : "s", fmt->wBitsPerSample);
+}
+
 /* Based on the mix format and the stream format, try to find a way to play
    what the user requested. */
 static void
 handle_channel_layout(cubeb_stream * stm, EDataFlow direction,
                       com_heap_ptr<WAVEFORMATEX> & mix_format,
-                      const cubeb_stream_params * stream_params)
+                      const cubeb_stream_params * stream_params,
+                      bool request_stream_layout)
 {
   com_ptr<IAudioClient> & audio_client =
       (direction == eRender) ? stm->output_client : stm->input_client;
@@ -2047,6 +2073,8 @@ handle_channel_layout(cubeb_stream * stm, EDataFlow direction,
      [1]:
      http://msdn.microsoft.com/en-us/library/windows/desktop/dd370811%28v=vs.85%29.aspx*/
   if (mix_format->wFormatTag != WAVE_FORMAT_EXTENSIBLE) {
+    LOG("(%p) %s IsFormatSupported skipped: mix format not extensible", stm,
+        DIRECTION_NAME);
     return;
   }
 
@@ -2057,11 +2085,19 @@ handle_channel_layout(cubeb_stream * stm, EDataFlow direction,
    * later. */
   WAVEFORMATEXTENSIBLE hw_mix_format = *format_pcm;
 
-  /* Get the channel mask by the channel layout.
-     If the layout is not supported, we will get a closest settings below. */
-  format_pcm->dwChannelMask = stream_params->layout;
-  mix_format->nChannels = stream_params->channels;
-  waveformatex_update_derived_properties(mix_format.get());
+  /* Ask for the stream's channel layout if requested. If the layout is not
+     supported, we will get a closest settings below. Otherwise, keep the
+     engine's own channel layout: the output mixer maps the stream layout onto
+     it, which avoids depending on how an audio enhancement (APO) handles a
+     layout it did not expose. */
+  if (request_stream_layout) {
+    format_pcm->dwChannelMask = stream_params->layout;
+    mix_format->nChannels = stream_params->channels;
+    waveformatex_update_derived_properties(mix_format.get());
+  }
+
+  log_wave_format(stm, direction, "IsFormatSupported candidate",
+                  mix_format.get());
 
   /* Check if wasapi will accept our channel layout request. */
   WAVEFORMATEX * tmp = nullptr;
@@ -2072,7 +2108,8 @@ handle_channel_layout(cubeb_stream * stm, EDataFlow direction,
     /* Channel layout not supported, but WASAPI gives us a suggestion. Use it,
        and handle the eventual upmix/downmix ourselves. Ignore the subformat of
        the suggestion, since it seems to always be IEEE_FLOAT. */
-    LOG("Using WASAPI suggested format: channels: %d", closest->nChannels);
+    log_wave_format(stm, direction, "IsFormatSupported suggested",
+                    closest.get());
     XASSERT(closest->wFormatTag == WAVE_FORMAT_EXTENSIBLE);
     WAVEFORMATEXTENSIBLE * closest_pcm =
         reinterpret_cast<WAVEFORMATEXTENSIBLE *>(closest.get());
@@ -2083,12 +2120,16 @@ handle_channel_layout(cubeb_stream * stm, EDataFlow direction,
     /* Not supported, no suggestion. This should not happen, but it does in the
        field with some sound cards. We restore the mix format, and let the rest
        of the code figure out the right conversion path. */
+    LOG("(%p) %s IsFormatSupported: unsupported, no suggestion, restoring "
+        "mix format",
+        stm, DIRECTION_NAME);
     XASSERT(mix_format->wFormatTag == WAVE_FORMAT_EXTENSIBLE);
     *reinterpret_cast<WAVEFORMATEXTENSIBLE *>(mix_format.get()) = hw_mix_format;
   } else if (hr == S_OK) {
-    LOG("Requested format accepted by WASAPI.");
+    LOG("(%p) %s IsFormatSupported: candidate accepted", stm, DIRECTION_NAME);
   } else {
-    LOG("IsFormatSupported unhandled error: %lx", hr);
+    LOG("(%p) %s IsFormatSupported unhandled error: %lx", stm, DIRECTION_NAME,
+        hr);
   }
 }
 
@@ -2234,8 +2275,6 @@ initialize_iaudioclient3(com_ptr<IAudioClient> & audio_client,
 }
 #endif
 
-#define DIRECTION_NAME (direction == eCapture ? "capture" : "render")
-
 template <typename T>
 int
 setup_wasapi_stream_one_side(cubeb_stream * stm,
@@ -2335,6 +2374,15 @@ setup_wasapi_stream_one_side(cubeb_stream * stm,
   }
   com_heap_ptr<WAVEFORMATEX> mix_format(tmp);
 
+  /* Capture always asks for the stream's layout. Render keeps the engine's
+     layout unless CUBEB_STREAM_PREF_NEGOTIATE_LAYOUT is set. */
+  bool request_stream_layout =
+      direction == eCapture ||
+      (stream_params->prefs & CUBEB_STREAM_PREF_NEGOTIATE_LAYOUT);
+  LOG("(%p) %s layout policy: %s", stm, DIRECTION_NAME,
+      request_stream_layout ? "stream" : "engine");
+  log_wave_format(stm, direction, "GetMixFormat", mix_format.get());
+
   mix_format->wBitsPerSample = stm->bytes_per_sample * 8;
   if (mix_format->wFormatTag == WAVE_FORMAT_PCM ||
       mix_format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
@@ -2364,7 +2412,11 @@ setup_wasapi_stream_one_side(cubeb_stream * stm,
    * use the default setting retrieved from the stream format of the audio
    * engine's internal processing by GetMixFormat. */
   if (mix_format->nChannels > 2) {
-    handle_channel_layout(stm, direction, mix_format, stream_params);
+    handle_channel_layout(stm, direction, mix_format, stream_params,
+                          request_stream_layout);
+  } else {
+    LOG("(%p) %s IsFormatSupported skipped: %u channels", stm, DIRECTION_NAME,
+        mix_format->nChannels);
   }
 
   mix_params->format = stream_params->format;
@@ -2372,10 +2424,11 @@ setup_wasapi_stream_one_side(cubeb_stream * stm,
   mix_params->channels = mix_format->nChannels;
   mix_params->layout = mask_to_channel_layout(mix_format.get());
 
-  LOG("Setup requested=[f=%d r=%u c=%u l=%u] mix=[f=%d r=%u c=%u l=%u]",
-      stream_params->format, stream_params->rate, stream_params->channels,
-      stream_params->layout, mix_params->format, mix_params->rate,
-      mix_params->channels, mix_params->layout);
+  LOG("(%p) %s Setup requested=[f=%d r=%u c=%u l=0x%x] "
+      "mix=[f=%d r=%u c=%u l=0x%x]",
+      stm, DIRECTION_NAME, stream_params->format, stream_params->rate,
+      stream_params->channels, stream_params->layout, mix_params->format,
+      mix_params->rate, mix_params->channels, mix_params->layout);
 
   DWORD flags = 0;
 
@@ -2455,13 +2508,15 @@ setup_wasapi_stream_one_side(cubeb_stream * stm,
     LOG("Initialized with IAudioClient3");
   } else {
 #endif
+  log_wave_format(stm, direction, "Initialize", mix_format.get());
   hr = audio_client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, latency_hns, 0,
                                 mix_format.get(), NULL);
 #if 0
   }
 #endif
   if (FAILED(hr)) {
-    LOG("Unable to initialize audio client for %s: %lx.", DIRECTION_NAME, hr);
+    LOG("(%p) Unable to initialize audio client for %s: %lx.", stm,
+        DIRECTION_NAME, hr);
     if (direction == eCapture && !is_loopback && hr == E_ACCESSDENIED) {
       return CUBEB_ERROR_PERMISSION_DENIED;
     }
@@ -2577,6 +2632,34 @@ copy_wide_string(const wchar_t * src)
   return copy;
 }
 
+/* Whether the input and output endpoints belong to the same audio device, and
+ * so likely share a clock. Assumes they do when this can't be determined. */
+bool
+wasapi_same_audio_device(cubeb_stream * stm)
+{
+  wasapi_default_devices defaults(stm->device_enumerator.get());
+  cubeb_device_info input_info;
+  if (wasapi_create_device(stm->context, input_info,
+                           stm->device_enumerator.get(),
+                           stm->input_device.get(), &defaults) != CUBEB_OK) {
+    return true;
+  }
+  cubeb_device_info output_info;
+  if (wasapi_create_device(stm->context, output_info,
+                           stm->device_enumerator.get(),
+                           stm->output_device.get(), &defaults) != CUBEB_OK) {
+    wasapi_destroy_device(&input_info);
+    return true;
+  }
+  bool same = !input_info.group_id[0] || !output_info.group_id[0] ||
+              !strcmp(input_info.group_id, output_info.group_id);
+  LOG("(%p) Input group id \"%s\", output group id \"%s\", same device: %d",
+      stm, input_info.group_id, output_info.group_id, same);
+  wasapi_destroy_device(&input_info);
+  wasapi_destroy_device(&output_info);
+  return same;
+}
+
 int
 setup_wasapi_stream(cubeb_stream * stm)
 {
@@ -2636,29 +2719,6 @@ setup_wasapi_stream(cubeb_stream * stm)
             utf8_to_wstr(reinterpret_cast<char const *>(matched));
       }
     }
-  }
-
-  // If we don't have an output device but are requesting a loopback device,
-  // we attempt to open that same device in output mode in order to drive the
-  // loopback via the output events.
-  stm->has_dummy_output = false;
-  if (!has_output(stm) &&
-      stm->input_stream_params.prefs & CUBEB_STREAM_PREF_LOOPBACK) {
-    stm->output_stream_params.rate = stm->input_stream_params.rate;
-    stm->output_stream_params.channels = stm->input_stream_params.channels;
-    stm->output_stream_params.layout = stm->input_stream_params.layout;
-    if (stm->input_device_id) {
-      if (std::unique_ptr<wchar_t[]> tmp =
-              copy_wide_string(stm->input_device_id.get())) {
-        XASSERT(!selected_output_device_id);
-        selected_output_device_id = std::move(tmp);
-      } else {
-        LOG("Failed to copy device identifier while copying input stream "
-            "configuration to output stream configuration to drive loopback.");
-        return CUBEB_ERROR;
-      }
-    }
-    stm->has_dummy_output = true;
   }
 
   if (has_output(stm)) {
@@ -2723,13 +2783,21 @@ setup_wasapi_stream(cubeb_stream * stm)
   cubeb_stream_params output_params = stm->output_mix_params;
   output_params.channels = stm->output_stream_params.channels;
 
+  cubeb_resampler_reclock reclock = CUBEB_RESAMPLER_RECLOCK_NONE;
+  if (has_input(stm) && has_real_output(stm) &&
+      !(stm->input_stream_params.prefs & CUBEB_STREAM_PREF_LOOPBACK) &&
+      !wasapi_same_audio_device(stm)) {
+    LOG("(%p) Reclocking duplex input", stm);
+    reclock = CUBEB_RESAMPLER_RECLOCK_INPUT;
+  }
+
   stm->resampler.reset(cubeb_resampler_create(
       stm, has_input(stm) ? &input_params : nullptr,
-      has_output(stm) && !stm->has_dummy_output ? &output_params : nullptr,
-      target_sample_rate, wasapi_data_callback, stm->user_ptr,
+      has_real_output(stm) ? &output_params : nullptr, target_sample_rate,
+      wasapi_data_callback, stm->user_ptr,
       stm->voice ? CUBEB_RESAMPLER_QUALITY_VOIP
                  : CUBEB_RESAMPLER_QUALITY_DESKTOP,
-      CUBEB_RESAMPLER_RECLOCK_NONE));
+      reclock));
   if (!stm->resampler) {
     LOG("Could not get a resampler");
     return CUBEB_ERROR;
@@ -2762,7 +2830,7 @@ setup_wasapi_stream(cubeb_stream * stm)
   }
 
   // Create output mixer.
-  if (has_output(stm) &&
+  if (has_real_output(stm) &&
       (stm->output_mix_params.layout != stm->output_stream_params.layout ||
        stm->output_mix_params.channels != stm->output_stream_params.channels)) {
     if (stm->output_mix_params.layout == CUBEB_LAYOUT_UNDEFINED) {
@@ -2774,9 +2842,14 @@ setup_wasapi_stream(cubeb_stream * stm)
         stm->output_stream_params.layout, stm->output_mix_params.channels,
         stm->output_mix_params.layout));
     assert(stm->output_mixer);
+    LOG("(%p) Output mixer enabled: c=%u l=0x%x -> c=%u l=0x%x", stm,
+        stm->output_stream_params.channels, stm->output_stream_params.layout,
+        stm->output_mix_params.channels, stm->output_mix_params.layout);
     // Input is up/down mixed when depacketized in get_input_buffer.
     stm->mix_buffer.resize(
         frames_to_bytes_before_mix(stm, stm->output_buffer_frame_count));
+  } else if (has_real_output(stm)) {
+    LOG("(%p) Output mixer not needed", stm);
   }
 
   return CUBEB_OK;
@@ -2838,6 +2911,26 @@ wasapi_stream_init(cubeb * context, cubeb_stream ** stream,
     stm->output_stream_params = *output_stream_params;
     stm->output_device_id =
         utf8_to_wstr(reinterpret_cast<char const *>(output_device));
+  } else if (stm->input_stream_params.prefs & CUBEB_STREAM_PREF_LOOPBACK) {
+    // If we don't have an output device but are requesting a loopback device,
+    // we attempt to open that same device in output mode in order to drive the
+    // loopback via the output events.
+    stm->output_stream_params.format = stm->input_stream_params.format;
+    stm->output_stream_params.rate = stm->input_stream_params.rate;
+    stm->output_stream_params.channels = stm->input_stream_params.channels;
+    stm->output_stream_params.layout = stm->input_stream_params.layout;
+    stm->output_stream_params.prefs = static_cast<cubeb_stream_prefs>(
+        stm->input_stream_params.prefs &
+        (CUBEB_STREAM_PREF_DISABLE_DEVICE_SWITCHING | CUBEB_STREAM_PREF_VOICE));
+    if (stm->input_device_id) {
+      stm->output_device_id = copy_wide_string(stm->input_device_id.get());
+      if (!stm->output_device_id) {
+        LOG("Failed to copy device identifier while copying input stream "
+            "configuration to output stream configuration to drive loopback.");
+        return CUBEB_ERROR;
+      }
+    }
+    stm->has_dummy_output = true;
   }
 
   if (stm->output_stream_params.prefs & CUBEB_STREAM_PREF_VOICE ||
@@ -3158,7 +3251,7 @@ wasapi_stream_get_position(cubeb_stream * stm, uint64_t * position)
   XASSERT(stm && position);
   auto_lock lock(stm->stream_reset_lock);
 
-  if (!has_output(stm)) {
+  if (!has_real_output(stm)) {
     return CUBEB_ERROR;
   }
 
@@ -3192,7 +3285,7 @@ wasapi_stream_get_latency(cubeb_stream * stm, uint32_t * latency)
 {
   XASSERT(stm && latency);
 
-  if (!has_output(stm)) {
+  if (!has_real_output(stm)) {
     return CUBEB_ERROR;
   }
 
@@ -3253,7 +3346,7 @@ wasapi_stream_set_volume(cubeb_stream * stm, float volume)
 {
   auto_lock lock(stm->stream_reset_lock);
 
-  if (!has_output(stm)) {
+  if (!has_real_output(stm)) {
     return CUBEB_ERROR;
   }
 
