@@ -50,6 +50,10 @@ class DeviceInputTrackManager {
   // Returns the first added NonNativeInputTrack if any. Otherwise, returns
   // nullptr.
   NonNativeInputTrack* GetFirstNonNativeInputTrack();
+  // Returns all NonNativeInputTracks, in the order they were added.
+  const nsTArray<RefPtr<NonNativeInputTrack>>& GetNonNativeInputTracks() const {
+    return mNonNativeInputTracks;
+  }
   // Adds DeviceInputTrack to the managing list.
   void Add(DeviceInputTrack* aTrack);
   // Removes DeviceInputTrack from the managing list.

@@ -386,6 +386,16 @@ void MediaTrackGraphImpl::CheckDriver() {
     return;
   }
 
+  // The preference can change without an event, e.g. through the voice stream
+  // pref. The native input is checked against the driver below.
+  for (const RefPtr<NonNativeInputTrack>& nonNative :
+       mDeviceInputTrackManagerGraphThread.GetNonNativeInputTracks()) {
+    if (nonNative->DevicePreference() !=
+        AudioInputDevicePreference(nonNative->mDeviceId)) {
+      ReevaluateInputDevice(nonNative->mDeviceId);
+    }
+  }
+
   AudioCallbackDriver* audioCallbackDriver =
       CurrentDriver()->AsAudioCallbackDriver();
   if (audioCallbackDriver && !audioCallbackDriver->OnFallback()) {
